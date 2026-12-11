@@ -57,9 +57,13 @@ per-language; the legal question set usable for a paired test is ~820, close to 
 ```
 src/sc/            chunkers, encoders, index, metrics, shard runner, aggregation
 src/sc/data/       scrape_legal, build_corpus, label_gold, translate_qa
-pipeline/          KFP v2 DAG (one GPU task per corpus x index language x model)
-scripts/           local_smoke.py (CPU, stub encoder), probe_cluster.sh
+pipeline/          KFP v2 DAG (optional; used if the KFP API is available)
+scripts/           run_shards.sh (Kubernetes Jobs runner), local_smoke.py, probe_cluster.sh
 ```
+
+Default runner is `scripts/run_shards.sh`: four GPU Jobs (one per doc language and
+model) plus an aggregate Job, pinned to the node that holds the RWO workspace PVC.
+The KFP DAG in `pipeline/` is equivalent and stays available.
 
 Pipeline DAG: `check_inputs` -> 4 GPU shards (`SC_CORPORA` x ar/en x 2 models) ->
 `aggregate`. Shards write one parquet each under `out_root`; aggregate writes
@@ -88,5 +92,7 @@ Pipeline knobs (set at compile time):
 | `SC_PVC` | empty | PVC claim to mount; empty = code/data baked into the image |
 | `SC_MOUNT` | `/mnt/sc` | mount path used by `repo_root`/`data_root`/`out_root` |
 | `SC_IMAGE` | `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime` | task image |
+| `SC_SHARD_SERIAL` | `1` | run shards one at a time (required for RWO claims) |
+| `SC_NODE` | empty | pin every task to this node (RWO: the node holding the volume) |
 
 See `RUNBOOK.md` for the end-to-end procedure.

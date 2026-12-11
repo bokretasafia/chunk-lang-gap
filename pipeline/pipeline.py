@@ -28,6 +28,9 @@ SHARDS = [
     for m in ("e5-large", "bge-m3")
 ]
 SERIAL = os.environ.get("SC_SHARD_SERIAL", "1") == "1"
+# RWO claims (e.g. ceph rbd home) can only attach to one node at a time; pin the
+# shards to the node that already holds the volume, e.g. the notebook's node.
+NODE = os.environ.get("SC_NODE", "")
 
 GPU_PKGS = [
     "sentence-transformers>=3.2", "transformers>=4.44", "faiss-gpu-cu12>=1.8",
@@ -57,6 +60,10 @@ def _common(task):
     task.set_memory_limit("32Gi")
     if k8s is not None:
         k8s.set_timeout(task, 12 * 3600)
+    if NODE:
+        if k8s is None:
+            raise SystemExit("SC_NODE is set but kfp-kubernetes is not installed")
+        k8s.add_node_selector(task, "kubernetes.io/hostname", NODE)
     _mount(task)
 
 
