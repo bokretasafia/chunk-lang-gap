@@ -23,8 +23,8 @@ UNITS=${UNITS:-token,char,article}
 REPS=${REPS:-2000}
 DRY=${DRY:-0}
 
-GPU_PKGS="'sentence-transformers>=3.2' 'transformers>=4.44' 'faiss-gpu-cu12>=1.8' 'pyarrow>=15' 'pandas>=2.1' 'numpy>=1.26' 'tqdm>=4.66'"
-CPU_PKGS="'pandas>=2.1' 'numpy>=1.26' 'pyarrow>=15' 'matplotlib>=3.8' 'tabulate>=0.9'"
+GPU_PKGS="'sentence-transformers>=3.2' 'transformers>=4.44' 'faiss-gpu-cu12>=1.8' 'pyarrow>=15,<18' 'pandas>=2.1' 'numpy>=1.26' 'tqdm>=4.66'"
+CPU_PKGS="'pandas>=2.1' 'numpy>=1.26' 'pyarrow>=15,<18' 'matplotlib>=3.8' 'tabulate>=0.9'"
 
 manifest() {  # name gpu(1/0) pip-pkgs command
   local name=$1 gpu=$2 pkgs=$3 cmd=$4 gpu_res=""

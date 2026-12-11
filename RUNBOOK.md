@@ -33,10 +33,11 @@ Total wall time: ~1-3 h scrape, ~10 min labeling, ~10 min translation,
 
 ```bash
 cd ~/chunk-lang-gap
-pip install "sentence-transformers>=3.2" transformers beautifulsoup4 lxml tabulate pyarrow pandas
+pip install "sentence-transformers>=3.2" transformers beautifulsoup4 lxml tabulate pandas "pyarrow>=15,<18"
 ```
 
-Torch is in the image; transformers is not. No FAISS in the notebook.
+Torch is in the image; transformers is not. No FAISS in the notebook. Keep pyarrow
+below 18: 18+ requires NumPy 2, and this stack is on NumPy 1.26.
 
 ## 2. Freeze the corpus (your step)
 
