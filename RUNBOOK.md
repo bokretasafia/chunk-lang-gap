@@ -88,7 +88,21 @@ python -m sc.data.build_corpus \
   --out data/frozen/corpus.parquet
 ```
 
-Prints `parallel laws: N` (expect ~250) and writes `data/frozen/extraction_check.csv`.
+The release already holds one language per law, so a law only needs its *other*
+language scraped; `build_corpus` fills the released language from the release when
+the scrape missed it. It prints `parallel laws: N`, `languages filled from released
+corpus`, `docs by source`, and writes `data/frozen/extraction_check.csv`
+(Jaccard only over documents whose released language was scraped).
+
+Scraped from two machines (e.g. a copy of `scraped_legal.jsonl` from my run got
+staged here) — merge first, longer text wins:
+
+```bash
+python scripts/merge_scraped.py raw/scraped_legal.jsonl raw/scraped_local.jsonl \
+  --out raw/scraped_merged.jsonl
+python -m sc.data.build_corpus --released raw/legal_corpus.parquet \
+  --scraped raw/scraped_merged.jsonl --out data/frozen/corpus.parquet
+```
 
 ```bash
 python - <<'PY'
@@ -97,9 +111,10 @@ print(pd.read_csv("data/frozen/extraction_check.csv").describe())
 PY
 ```
 
-Gate: median token Jaccard >= 0.90 (spot checks on 3 laws gave 0.98; lower means the
-HTML extractor grabbed the wrong block — send me the CSV). Stop if
-`parallel laws < 150`: the paired test loses power.
+Gate: `parallel laws` >= 180 (of 390); median token Jaccard >= 0.90 on the
+scraped-vs-released rows (spot checks on 3 laws gave 0.98; lower means the HTML
+extractor grabbed the wrong block — send me the CSV). Below ~150 pairs the paired
+test loses power.
 
 ## 3. Gold labels + audit (GPU, ~10 min)
 
