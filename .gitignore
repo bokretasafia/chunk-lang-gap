@@ -1,6 +1,6 @@
-data/
+/data/
+/results/
+/pipeline.yaml
 .venv/
 __pycache__/
 *.pyc
-results/
-pipeline.yaml
