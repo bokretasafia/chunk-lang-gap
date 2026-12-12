@@ -14,6 +14,7 @@ from collections import Counter
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 from ..text import article_label, match_norm, normalize_text
 
@@ -105,6 +106,11 @@ def main(argv=None):
 
     df = pd.DataFrame(out).drop_duplicates(subset=["doc_id", "lang"])
     df.to_parquet(a.out, index=False)
+    # pandas>=3 metadata fails to deserialize on pandas 2.x readers (the cluster)
+    t = pq.read_table(a.out)
+    meta = dict(t.schema.metadata or {})
+    meta.pop(b"pandas", None)
+    pq.write_table(t.replace_schema_metadata(meta), a.out)
     chk = pd.DataFrame(checks)
     if not chk.empty:
         chk.to_csv(Path(a.out).with_name("extraction_check.csv"), index=False)
