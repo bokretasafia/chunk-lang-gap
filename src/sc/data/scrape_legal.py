@@ -19,6 +19,8 @@ from bs4 import BeautifulSoup
 HOSTS = ("uaelegislation.gov.ae", "www.uaelegislation.gov.ae")
 ART_AR = re.compile(r"المادة\s*[\(\[]?\s*[\d\u0660-\u0669]+")
 ART_EN = re.compile(r"Article\s*[\(\[]?\s*\d+")
+GOOD_CHARS = 2000   # shorter pages are metadata-only snapshots, not law text
+GOOD_ARTS = 3
 
 
 def make_session() -> requests.Session:
@@ -62,10 +64,21 @@ def snapshots(session, lang: str, law_id: str) -> list[str]:
     return []
 
 
+def score_html(html: str, lang: str) -> tuple[int, int, str, str]:
+    title, text = extract_main(html)
+    n = len((ART_AR if lang == "ar" else ART_EN).findall(text))
+    return n, len(text), title, text
+
+
 def fetch_html(session, lang: str, law_id: str, cache: Path) -> tuple[str | None, str | None]:
     path = cache / lang / f"{law_id}.html"
+    best = None  # (articles, chars, html, url)
     if path.exists() and path.stat().st_size > 20_000:
-        return path.read_text(encoding="utf-8", errors="replace"), "cache"
+        html = path.read_text(encoding="utf-8", errors="replace")
+        n, c, _, _ = score_html(html, lang)
+        if n >= GOOD_ARTS and c >= GOOD_CHARS:
+            return html, "cache"
+        best = (n, c, html, "cache")  # junk snapshot: look for a better one
     for ts in reversed(snapshots(session, lang, law_id)):
         for host in HOSTS:
             url = f"https://web.archive.org/web/{ts}id_/https://{host}/{lang}/legislations/{law_id}"
@@ -75,10 +88,18 @@ def fetch_html(session, lang: str, law_id: str, cache: Path) -> tuple[str | None
                 continue
             if "Article" not in r.text and "المادة" not in r.text:
                 continue
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(r.text, encoding="utf-8")
-            return r.text, url
-    return None, None
+            n, c, _, _ = score_html(r.text, lang)
+            if best is None or (n, c) > best[:2]:
+                best = (n, c, r.text, url)
+                if n >= GOOD_ARTS and c >= GOOD_CHARS:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(r.text, encoding="utf-8")
+                    return r.text, url
+    if best is None or best[3] == "cache":
+        return (best[2], best[3]) if best else (None, None)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(best[2], encoding="utf-8")
+    return best[2], best[3]
 
 
 def extract_main(html: str) -> tuple[str, str]:
@@ -109,6 +130,9 @@ def main(argv=None):
     p.add_argument("--cache", required=True)
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--sleep", type=float, default=1.5)
+    p.add_argument("--only-junk", action="store_true",
+                   help="re-fetch only rows already in --out whose snapshot was a "
+                        "metadata page (short or no article labels)")
     a = p.parse_args(argv)
 
     import pyarrow.parquet as pq
@@ -121,20 +145,29 @@ def main(argv=None):
     out.parent.mkdir(parents=True, exist_ok=True)
     cache = Path(a.cache)
     done = set()
+    junk = set()
     if out.exists():
+        last = {}
         for line in out.read_text(encoding="utf-8").splitlines():
             try:
                 r = json.loads(line)
-                done.add((r["law_id"], r["lang"]))
+                last[(r["law_id"], r["lang"])] = r
             except Exception:
                 pass
+        done = set(last)
+        junk = {k for k, r in last.items()
+                if r.get("chars", 0) < GOOD_CHARS or r.get("n_articles", 0) == 0}
 
     session = make_session()
     stats = {"ok": 0, "miss": 0, "skipped": 0}
     with out.open("a", encoding="utf-8") as fh:
         for i, law_id in enumerate(law_ids):
             for lang in ("en", "ar"):
-                if (law_id, lang) in done:
+                key = (law_id, lang)
+                if a.only_junk:
+                    if key not in junk:
+                        continue
+                elif key in done:
                     stats["skipped"] += 1
                     continue
                 html, src = fetch_html(session, lang, law_id, cache)

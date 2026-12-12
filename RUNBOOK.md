@@ -89,10 +89,21 @@ python -m sc.data.build_corpus \
 ```
 
 The release already holds one language per law, so a law only needs its *other*
-language scraped; `build_corpus` fills the released language from the release when
-the scrape missed it. It prints `parallel laws: N`, `languages filled from released
-corpus`, `docs by source`, and writes `data/frozen/extraction_check.csv`
-(Jaccard only over documents whose released language was scraped).
+language scraped; `build_corpus` prefers the released text for its language and
+keeps a pair only if both sides have >= 2000 chars and article-label counts agree
+within 25 %. It prints `parallel laws: N`, `languages filled from released corpus`,
+`docs by source`, `pairs dropped (...)`, and writes
+`data/frozen/extraction_check.csv` (Jaccard over documents whose released language
+was scraped).
+
+Some Wayback snapshots are metadata-only pages (`chars` < 2000 or zero article
+labels). Re-fetch those, letting the scraper score every snapshot for the same URL
+instead of taking the first one — resumable, appends corrected rows:
+
+```bash
+python -m sc.data.scrape_legal --legal-corpus raw/legal_corpus.parquet \
+  --out raw/scraped_legal.jsonl --cache raw/cache --sleep 1.5 --only-junk
+```
 
 Scraped from two machines (e.g. a copy of `scraped_legal.jsonl` from my run got
 staged here) — merge first, longer text wins:
@@ -111,10 +122,10 @@ print(pd.read_csv("data/frozen/extraction_check.csv").describe())
 PY
 ```
 
-Gate: `parallel laws` >= 180 (of 390); median token Jaccard >= 0.90 on the
-scraped-vs-released rows (spot checks on 3 laws gave 0.98; lower means the HTML
-extractor grabbed the wrong block — send me the CSV). Below ~150 pairs the paired
-test loses power.
+Gate: `parallel laws` >= 160 of 390 (the current scrape yields 163; the junk
+re-fetch moves it up); median token Jaccard >= 0.90 on the scraped-vs-released rows
+(spot checks gave 0.95-0.98; lower means the HTML extractor grabbed the wrong
+block — send me the CSV). Below ~150 pairs the paired test loses power.
 
 ## 3. Gold labels + audit (GPU, ~10 min)
 

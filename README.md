@@ -48,17 +48,19 @@ Selecting overlaps pooled across languages avoids per-language tuning bias.
 - The missing-language question is produced by NLLB-200 distilled; ~100 items are
   checked by a native speaker.
 - Parallel coverage: the release holds each law in exactly one language, so a pair
-  needs only the *other* language scraped. `build_corpus` fills the released
-  language from the release itself when the scrape missed it (it also keeps both
-  sides scraped when available) and records provenance per document in `source`
-  (`scraped` / `released`). Where a released-language document was scraped, it
-  agrees with the released text at ~0.98 token Jaccard.
+  needs only the *other* language scraped. `build_corpus` prefers the released text
+  for its language, fills it in when the scrape missed it, and keeps the pair only
+  if both sides have >= 2000 chars and their unique article-label counts agree
+  within 25 % (page snapshots that are metadata-only otherwise slip through).
+  Provenance is recorded per document in `source` (`scraped` / `released`). Where a
+  released-language document was scraped, it agrees with the released text at
+  ~0.95-0.99 token Jaccard.
 
 Known limitations: gold labels are inferred, not given; article labels are
-per-language; some documents come from the released text rather than a scrape
-(`source` column, agreement ~0.98 limits the confound); the legal question set
-usable for a paired test is in the hundreds, close to the 800 pairs needed for a
-5-point effect; travel has no doc-id to URL mapping yet.
+per-language; every pair mixes one released doc with one scraped doc (`source`
+column; agreement >=0.95 limits the confound); the legal question set usable for a
+paired test is in the hundreds, near the 800 pairs needed for a 5-point effect;
+travel has no doc-id to URL mapping yet.
 
 ## Layout
 
