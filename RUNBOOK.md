@@ -33,11 +33,18 @@ Total wall time: ~1-3 h scrape, ~10 min labeling, ~10 min translation,
 
 ```bash
 cd ~/chunk-lang-gap
-pip install "sentence-transformers>=3.2" transformers beautifulsoup4 lxml tabulate pandas "pyarrow>=15,<18"
+pip install --user "numpy>=2.2,<2.3" "pandas==2.2.3" "pyarrow==17.0.0"
+pip install "sentence-transformers>=3.2" transformers beautifulsoup4 lxml tabulate
 ```
 
-Torch is in the image; transformers is not. No FAISS in the notebook. Keep pyarrow
-below 18: 18+ requires NumPy 2, and this stack is on NumPy 1.26.
+Torch is in the image; transformers is not. No FAISS in the notebook.
+
+Known-good resolved stack (user site shadows the conda copies): numpy 2.2.6,
+pandas 2.2.3, pyarrow 17.0.0, Python 3.11. The image's conda pandas 2.2.3 is
+built against NumPy 2 headers and fails on any `to_pandas()`/`Index` call under
+the image's numpy 1.26.4 (`TypeError: Cannot convert numpy.ndarray to
+numpy.ndarray`); the user-site NumPy 2.2 fixes it, and torch 2.5.1, scipy,
+sklearn and pyarrow 17 all work on it. Do not mix the conda numpy back in.
 
 ## 2. Freeze the corpus (your step)
 
