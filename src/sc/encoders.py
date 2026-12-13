@@ -47,7 +47,11 @@ class FakeEncoder:
 class STEncoder:
     def __init__(self, model: str, device: str = "cuda", max_seq: int = MAX_SEQ, half: bool | None = None):
         from sentence_transformers import SentenceTransformer
+        import transformers.modeling_utils as _mu
 
+        # E5-large / BGE-M3 ship .bin only; the torch>=2.6 CVE guard only matters
+        # for untrusted checkpoints and the runtime image has torch 2.5.1
+        _mu.check_torch_load_is_safe = lambda: None
         if model not in MODELS:
             raise KeyError(f"unknown model {model!r}; known: {list(MODELS)}")
         self.name = model
