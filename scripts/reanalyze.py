@@ -127,7 +127,7 @@ def holm(pvals) -> np.ndarray:
 
 def with_holm(df: pd.DataFrame, mode: str) -> pd.DataFrame:
     df = df.copy()
-    df["mode"] = mode
+    df["grid"] = mode
     df["p_holm_all"] = np.nan
     df["p_holm_primary"] = np.nan
     for kind in df["kind"].unique():
@@ -211,19 +211,19 @@ def summary_md(rows: pd.DataFrame, out: Path) -> str:
                         ("same_language", "Same-language contrast (ar/ar - en/en)")]:
         k = rows[rows.kind == kind]
         lines += [f"## {title}", "",
-                  "| mode | family | tests | p<.05 | Holm p<.05 |",
+                  "| grid | family | tests | p<.05 | Holm p<.05 |",
                   "|---|---|---|---|---|"]
-        for mode in sorted(k["mode"].unique()):
+        for grid in sorted(k["grid"].unique()):
             for fam in ("all", "primary"):
-                m = k[(k["mode"] == mode) & (k.metric.isin(PRIMARY) if fam == "primary" else k.metric.notna())]
+                m = k[(k["grid"] == grid) & (k.metric.isin(PRIMARY) if fam == "primary" else k.metric.notna())]
                 if m.empty:
                     continue
                 col = "p_holm_all" if fam == "all" else "p_holm_primary"
                 m = m[m[col].notna()]
-                lines.append(f"| {mode} | {fam} | {len(m)} | "
+                lines.append(f"| {grid} | {fam} | {len(m)} | "
                              f"{int((m.p < .05).sum())} | {int((m[col] < .05).sum())} |")
         lines.append("")
-    top = (rows[(rows.kind == "cross_language") & (rows.mode == "selected") & (rows.p_holm_primary < .05)]
+    top = (rows[(rows.kind == "cross_language") & (rows["grid"] == "selected") & (rows.p_holm_primary < .05)]
            .sort_values("p_holm_primary").head(20))
     if not top.empty:
         cols = ["model", "unit", "query_lang", "metric", "size_a", "size_b",
@@ -231,7 +231,7 @@ def summary_md(rows: pd.DataFrame, out: Path) -> str:
                 "p_holm_all", "p_holm_primary"]
         lines += ["## Top Holm-significant cross-language effects (selected grid)", "",
                   _table(top[cols].round(4)), ""]
-    same = rows[(rows.kind == "same_language") & (rows.mode == "selected") & (rows.p < .05)]
+    same = rows[(rows.kind == "same_language") & (rows["grid"] == "selected") & (rows.p < .05)]
     if not same.empty:
         cols = ["model", "unit", "metric", "size_a", "size_b",
                 "gap_a", "gap_b", "did", "ci_lo", "ci_hi", "p",
