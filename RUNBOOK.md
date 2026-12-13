@@ -154,9 +154,11 @@ paired top-1, kept/dropped counts.
 ```bash
 python - <<'PY'
 import pandas as pd
-q = pd.read_parquet("data/frozen/qa.parquet")
-print(q.groupby(["corpus", "question_lang"]).size())
-print("gold lang:", q["gold_lang"].value_counts().to_dict())
+q = pd.read_parquet("data/frozen/gold_legal.parquet")
+k = q[q.keep]
+print("kept:", len(k))
+print(k.groupby(["corpus", "question_lang"]).size())
+print("gold lang:", k["gold_lang"].value_counts().to_dict())
 PY
 ```
 
@@ -167,28 +169,30 @@ laws paired), kept >= 500 items overall, both `question_lang` values present, bo
 Audit 150 inferred gold documents (the defense for LaBSE labeling):
 
 ```bash
-python - <<'PY'
-import pandas as pd
-a = pd.read_csv("data/frozen/label_audit.csv")
-a.sample(min(150, len(a)), random_state=0).to_csv("raw/label_audit_150.csv", index=False)
-PY
+python scripts/make_audit.py \
+  --qa data/frozen/gold_legal.parquet \
+  --corpus data/frozen/corpus.parquet \
+  --out data/frozen/audit --n 150
 ```
 
-Check `answer` vs the gold document title per row; record the error rate in
+Open `data/frozen/audit.html` in the JupyterLab file browser (worst lexical
+overlap first; red = overlap < 0.3, paraphrase is fine, judge semantics). Mark
+`verdict` 1/0 per row in `data/frozen/audit.csv` and record the error rate in
 `results/label_audit_notes.md`. Above ~15 % errors: tighten to
-`--min-score 0.35 --min-margin 0.07` and rerun.
+`--min-score 0.35 --min-margin 0.07` and rerun both label_gold and the audit.
 
 ## 4. Translate the missing question (~10 min)
 
 ```bash
 python -m sc.data.translate_qa \
-  --qa data/frozen/qa.parquet \
+  --qa data/frozen/gold_legal.parquet \
   --out data/frozen/qa.parquet \
-  --device cuda
+  --device cpu
 ```
 
-NLLB-200 distilled (~2.4 GB, into `~/hf`). Gate: `bilingual fill rate` = `100.0%`.
-Cached in `data/frozen/qa.cache.jsonl`, so re-runs are free.
+Use `--device cuda` when the MIG slice is free. NLLB-200 distilled (~2.4 GB, into
+`~/hf`). Gate: `bilingual fill rate` = `100.0%`. Cached in
+`data/frozen/qa.cache.jsonl`, so re-runs are free.
 
 ```bash
 python - <<'PY'
