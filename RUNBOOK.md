@@ -227,6 +227,17 @@ KFP is not usable right now (backend 503). `scripts/run_shards.sh` submits four 
 Jobs (legal x {en, ar} x {e5-large, bge-m3}) then a CPU aggregate Job, all pinned to
 `worker4`, mounting the workspace at `/mnt/sc`, waiting for each to finish.
 
+**But** the namespace quota `kf-resource-quota` allows only 1 GPU and the notebook
+pod itself holds it, so GPU Jobs fail with `exceeded quota ... requests.nvidia.com/gpu`.
+Run the shards inside the notebook instead (it already owns the device; completed
+shards are skipped on re-run):
+
+```bash
+nohup bash scripts/run_local.sh > results/shards_local.log 2>&1 &
+tail -f results/shards_local.log
+```
+
+
 Preview the manifests first (5 docs: 4 shards + aggregate):
 
 ```bash
