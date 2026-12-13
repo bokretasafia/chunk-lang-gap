@@ -139,12 +139,17 @@ block — send me the CSV). Below ~150 pairs the paired test loses power.
 ```bash
 python -m sc.data.label_gold \
   --corpus data/frozen/corpus.parquet \
+  --released raw/legal_corpus.parquet \
   --benchmark raw/legal_benchmark.parquet \
   --out data/frozen/qa.parquet \
   --device cuda
 ```
 
-Downloads LaBSE (~1.8 GB) into `~/hf`. Prints kept/dropped counts.
+Downloads LaBSE (~1.8 GB) into `~/hf`. Rank candidates over **all 390 released
+laws** (`--released`), then keep an item only if its top-1 law is in the paired
+corpus — otherwise a benchmark item whose law never got paired can be "matched"
+to some wrong published law and poison the gold set. Prints the share with a
+paired top-1, kept/dropped counts.
 
 ```bash
 python - <<'PY'
@@ -155,8 +160,9 @@ print("gold lang:", q["gold_lang"].value_counts().to_dict())
 PY
 ```
 
-Gate: >= 60 % kept, both `question_lang` values present, both `gold_lang` values
-present. Kept < 40 % -> rerun with `--min-score 0.25 --min-margin 0.03`.
+Gate: `top-1 law in paired set` >= 40 % (coverage ceiling is ~48 %: 188 of 390
+laws paired), kept >= 500 items overall, both `question_lang` values present, both
+`gold_lang` values present. Kept < 500 -> rerun with `--min-score 0.25 --min-margin 0.03`.
 
 Audit 150 inferred gold documents (the defense for LaBSE labeling):
 
