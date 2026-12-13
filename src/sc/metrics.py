@@ -6,7 +6,7 @@ import numpy as np
 
 def query_metrics(doc_ids, n_tokens, art_ids, scores, idxs,
                   gold_doc: str, gold_art: str | None = None,
-                  budgets=(512, 2000), ks=(1, 5, 10), auc_window: int = 50) -> dict:
+                  budgets=(512, 2000), ks=(1, 5, 10, 20), auc_window: int = 50) -> dict:
     idxs = np.asarray(idxs)
     doc_ids = np.asarray(doc_ids, dtype=object)
     n_tokens = np.asarray(n_tokens)

@@ -22,8 +22,11 @@ from .index import FlatIndex
 from .metrics import query_metrics
 
 
-def load_corpus(parquet: str, corpus: str, lang: str) -> list[dict]:
-    df = pd.read_parquet(parquet, columns=["doc_id", "corpus", "lang", "text"])
+def load_corpus(parquet: str, corpus: str, lang: str, with_title: bool = False) -> list[dict]:
+    cols = ["doc_id", "corpus", "lang", "text"]
+    if with_title:
+        cols.append("title")
+    df = pd.read_parquet(parquet, columns=cols)
     df = df[(df["corpus"] == corpus) & (df["lang"] == lang)]
     if df.empty:
         raise SystemExit(f"no docs for corpus={corpus} lang={lang} in {parquet}")
@@ -45,9 +48,11 @@ def evaluate_shard(corpus_parquet: str, qa_parquet: str, out_dir: str,
                    units=("token", "char", "article"),
                    token_sizes=TOKEN_SIZES, char_sizes=CHAR_SIZES, overlaps=OVERLAPS,
                    device: str = "cuda", fake: bool = False, max_queries: int | None = None,
-                   topk: int = TOPK, budgets=BUDGETS, dev_frac: float = 0.2) -> str:
+                   topk: int = TOPK, budgets=BUDGETS, dev_frac: float = 0.2,
+                   prepend_title: bool = False, probe: bool = False) -> str:
     t_start = time.time()
-    docs = load_corpus(corpus_parquet, corpus, doc_lang)
+    docs = load_corpus(corpus_parquet, corpus, doc_lang, with_title=prepend_title)
+    titles = {d["doc_id"]: str(d.get("title") or "").strip() for d in docs} if prepend_title else {}
     qa = load_queries(qa_parquet, corpus, dev_frac)
     if max_queries:
         qa = qa.groupby("split", group_keys=False, sort=False).head(max_queries)
@@ -64,6 +69,8 @@ def evaluate_shard(corpus_parquet: str, qa_parquet: str, out_dir: str,
         qvecs[ql] = enc.encode(texts, "query") if qmask[ql].any() else None
 
     Path(out_dir).mkdir(parents=True, exist_ok=True)
+    out_root = Path(out_dir) / "probe" if probe else Path(out_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
     rows: list[dict] = []
     timings: list[dict] = []
 
@@ -78,7 +85,11 @@ def evaluate_shard(corpus_parquet: str, qa_parquet: str, out_dir: str,
         arts = np.array([c.article for c in chunks], dtype=object)
         ntok = np.array([c.n_tokens for c in chunks], dtype=np.int32)
 
-        mat = enc.encode([c.text for c in chunks], "passage")
+        texts = [c.text for c in chunks]
+        if prepend_title:
+            texts = [f"{titles[c.doc_id]}\n{t}" if titles.get(c.doc_id) else t
+                     for c, t in zip(chunks, texts)]
+        mat = enc.encode(texts, "passage")
         idx = FlatIndex(mat.shape[1])
         idx.build(mat)
 
@@ -105,14 +116,14 @@ def evaluate_shard(corpus_parquet: str, qa_parquet: str, out_dir: str,
         print(f"[{corpus}/{doc_lang}/{model}] {cfg['unit']} size={cfg['size']} ov={cfg['overlap']} "
               f"chunks={len(chunks)} {time.time() - t0:.0f}s", flush=True)
 
-    out = Path(out_dir) / f"results_{corpus}_{doc_lang}_{model}.parquet"
+    out = out_root / f"results_{corpus}_{doc_lang}_{model}.parquet"
     df = pd.DataFrame(rows)
     df["exp"] = experiment_version()
     df.to_parquet(out, index=False)
     meta = dict(corpus=corpus, doc_lang=doc_lang, model=model, n_docs=len(docs),
-                n_queries=int(len(qa)), timings=timings,
+                n_queries=int(len(qa)), prepend_title=prepend_title, timings=timings,
                 total_secs=round(time.time() - t_start, 1))
-    (Path(out_dir) / f"meta_{corpus}_{doc_lang}_{model}.json").write_text(json.dumps(meta, indent=2))
+    (out_root / f"meta_{corpus}_{doc_lang}_{model}.json").write_text(json.dumps(meta, indent=2))
     print(f"wrote {out} rows={len(df)} in {time.time() - t_start:.0f}s", flush=True)
     return str(out)
 
@@ -132,6 +143,10 @@ def main(argv=None):
     p.add_argument("--device", default="cuda")
     p.add_argument("--fake-encoder", action="store_true")
     p.add_argument("--max-queries", type=int, default=None)
+    p.add_argument("--prepend-title", action="store_true",
+                   help="embed chunks as 'title\\ntext' (ablations go to out-dir/probe/)")
+    p.add_argument("--probe", action="store_true",
+                   help="write to out-dir/probe/ so reanalysis globs stay clean")
     a = p.parse_args(argv)
 
     evaluate_shard(
@@ -141,6 +156,7 @@ def main(argv=None):
         char_sizes=tuple(int(x) for x in a.char_sizes.split(",")),
         overlaps=tuple(float(x) for x in a.overlaps.split(",")),
         device=a.device, fake=a.fake_encoder, max_queries=a.max_queries,
+        prepend_title=a.prepend_title, probe=a.probe,
     )
 
 
