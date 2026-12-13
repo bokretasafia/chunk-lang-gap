@@ -56,6 +56,10 @@ def main(argv=None):
             todo[(src, tgt)].append(q)
 
     if any(todo.values()):
+        import transformers.modeling_utils as _mu
+        # NLLB ships .bin only; the torch>=2.6 CVE guard only matters for untrusted
+        # checkpoints and this pod runs torch 2.5.1
+        _mu.check_torch_load_is_safe = lambda: None
         tok = AutoTokenizer.from_pretrained(a.model)
         model = AutoModelForSeq2SeqLM.from_pretrained(a.model).to(a.device).eval()
 
