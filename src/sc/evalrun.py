@@ -15,9 +15,9 @@ import numpy as np
 import pandas as pd
 
 from .chunking import make_chunks
-from .config import (BUDGETS, CHAR_SIZES, OVERLAPS, TOKEN_SIZES, TOPK,
+from .config import (MODELS, BUDGETS, CHAR_SIZES, OVERLAPS, TOKEN_SIZES, TOPK,
                      chunk_configs, experiment_version, split_of)
-from .encoders import get_encoder
+from .encoders import get_chunk_tokenizer, get_encoder
 from .index import FlatIndex
 from .metrics import query_metrics
 
@@ -58,6 +58,7 @@ def evaluate_shard(corpus_parquet: str, qa_parquet: str, out_dir: str,
         qa = qa.groupby("split", group_keys=False, sort=False).head(max_queries)
 
     enc = get_encoder(model, device=device, fake=fake)
+    chunk_tok = get_chunk_tokenizer(fake)
     qcols = {"ar": "question_ar", "en": "question_en"}
     qvecs, qmask = {}, {}
     for ql, col in qcols.items():
@@ -78,7 +79,7 @@ def evaluate_shard(corpus_parquet: str, qa_parquet: str, out_dir: str,
         t0 = time.time()
         chunks = []
         for d in docs:
-            chunks.extend(make_chunks(d, cfg["unit"], cfg["size"], cfg["overlap"], enc.tokenizer))
+            chunks.extend(make_chunks(d, cfg["unit"], cfg["size"], cfg["overlap"], chunk_tok))
         if not chunks:
             continue
         doc_ids = np.array([c.doc_id for c in chunks], dtype=object)
@@ -135,7 +136,7 @@ def main(argv=None):
     p.add_argument("--out-dir", required=True)
     p.add_argument("--corpus", required=True, choices=["legal", "travel"])
     p.add_argument("--doc-lang", required=True, choices=["ar", "en"])
-    p.add_argument("--model", required=True, choices=["e5-large", "bge-m3"])
+    p.add_argument("--model", required=True, choices=list(MODELS))
     p.add_argument("--units", default="token,char,article")
     p.add_argument("--token-sizes", default=",".join(map(str, TOKEN_SIZES)))
     p.add_argument("--char-sizes", default=",".join(map(str, CHAR_SIZES)))

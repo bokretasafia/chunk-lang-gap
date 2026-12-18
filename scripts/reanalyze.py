@@ -78,7 +78,7 @@ def cross_language_did(sub: pd.DataFrame, reps: int) -> pd.DataFrame:
                     gap_a=point[f"ar|{a}"] - point[f"en|{a}"],
                     gap_b=point[f"ar|{b}"] - point[f"en|{b}"],
                     did=did_b.mean(), ci_lo=lo, ci_hi=hi,
-                    p=min(1.0, 2 * min((did_b <= 0).mean(), (did_b >= 0).mean())),
+                    p=min(1.0, 2 * min(((did_b <= 0).sum() + 1) / (len(did_b) + 1), ((did_b >= 0).sum() + 1) / (len(did_b) + 1))),
                     reps=len(did_b)))
     return pd.DataFrame(rows)
 
@@ -109,7 +109,7 @@ def same_language_did(sub: pd.DataFrame, reps: int) -> pd.DataFrame:
                     gap_a=point[f"ar|{a}"] - point[f"en|{a}"],
                     gap_b=point[f"ar|{b}"] - point[f"en|{b}"],
                     did=did_b.mean(), ci_lo=lo, ci_hi=hi,
-                    p=min(1.0, 2 * min((did_b <= 0).mean(), (did_b >= 0).mean())),
+                    p=min(1.0, 2 * min(((did_b <= 0).sum() + 1) / (len(did_b) + 1), ((did_b >= 0).sum() + 1) / (len(did_b) + 1))),
                     reps=len(did_b)))
     return pd.DataFrame(rows)
 
@@ -248,7 +248,7 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--results-dir", default=str(Path.home() / "results"))
     p.add_argument("--out-dir", default=None)
-    p.add_argument("--reps", type=int, default=2000)
+    p.add_argument("--reps", type=int, default=20000)
     p.add_argument("--plot-metric", default="hit5")
     a = p.parse_args(argv)
     out_dir = Path(a.out_dir or Path(a.results_dir) / "reanalysis")

@@ -7,7 +7,7 @@ import zlib
 
 import numpy as np
 
-from .config import MAX_SEQ, MODELS, PREFIXES
+from .config import CHUNK_TOKENIZER, MAX_SEQ, MODEL_OPTS, MODELS, PREFIXES
 
 
 class _RegexTokenizer:
@@ -55,8 +55,14 @@ class STEncoder:
         if model not in MODELS:
             raise KeyError(f"unknown model {model!r}; known: {list(MODELS)}")
         self.name = model
-        self.model = SentenceTransformer(MODELS[model], device=device)
-        self.model.max_seq_length = max_seq
+        opts = MODEL_OPTS.get(model, {})
+        self.model = SentenceTransformer(
+        MODELS[model],
+        device=device,
+        trust_remote_code=opts.get("trust_remote_code", False),
+        revision=opts.get("revision", "main")
+        )
+        self.model.max_seq_length = opts.get("max_seq", max_seq)
         self.device = device
         if half is None:
             half = device.startswith("cuda")
@@ -75,6 +81,20 @@ class STEncoder:
             show_progress_bar=False,
         )
         return np.asarray(vecs, dtype=np.float32)
+
+
+_CHUNK_TOK = None
+
+
+def get_chunk_tokenizer(fake: bool = False):
+    """The shared tokenizer used to CUT documents (identical for every model)."""
+    global _CHUNK_TOK
+    if fake:
+        return _RegexTokenizer()
+    if _CHUNK_TOK is None:
+        from transformers import AutoTokenizer
+        _CHUNK_TOK = AutoTokenizer.from_pretrained(CHUNK_TOKENIZER)
+    return _CHUNK_TOK
 
 
 def get_encoder(model: str, device: str = "cuda", fake: bool = False, dim: int = 512):

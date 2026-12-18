@@ -32,7 +32,7 @@ def select_overlap(dev: pd.DataFrame) -> pd.DataFrame:
 
 
 def _bootstrap_group_means(df: pd.DataFrame, value: str, cluster: str, group: str,
-                           reps: int = 2000, seed: int = 0, block: int = 250):
+                           reps: int = 20000, seed: int = 0, block: int = 250):
     clusters = pd.Categorical(df[cluster])
     codes = clusters.codes
     groups = pd.Categorical(df[group])
@@ -62,7 +62,7 @@ def aggregate_metrics(df: pd.DataFrame, overlap_map: pd.DataFrame) -> pd.DataFra
     return out.reset_index()
 
 
-def interaction_table(df: pd.DataFrame, overlap_map: pd.DataFrame, reps: int = 2000) -> pd.DataFrame:
+def interaction_table(df: pd.DataFrame, overlap_map: pd.DataFrame, reps: int = 20000) -> pd.DataFrame:
     sel = df.merge(overlap_map, on=["corpus", "model", "unit", "size", "overlap"])
     rows = []
     for (corpus, model, unit, ql), sub in sel.groupby(["corpus", "model", "unit", "query_lang"]):
@@ -88,7 +88,7 @@ def interaction_table(df: pd.DataFrame, overlap_map: pd.DataFrame, reps: int = 2
                 if did_b.size == 0:
                     continue
                 lo, hi = np.percentile(did_b, [2.5, 97.5])
-                p = min(1.0, 2 * min((did_b <= 0).mean(), (did_b >= 0).mean()))
+                p = min(1.0, 2 * min(((did_b <= 0).sum() + 1) / (len(did_b) + 1), ((did_b >= 0).sum() + 1) / (len(did_b) + 1)))
                 rows.append(dict(corpus=corpus, model=model, unit=unit, query_lang=ql,
                                  metric=metric, size_a=a, size_b=b,
                                  gap_a=gap_a, gap_b=gap_b, did=gap_b - gap_a,
@@ -142,7 +142,7 @@ def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--results-dir", required=True)
     p.add_argument("--out-dir", default=None)
-    p.add_argument("--reps", type=int, default=2000)
+    p.add_argument("--reps", type=int, default=20000)
     a = p.parse_args(argv)
     out_dir = Path(a.out_dir or a.results_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

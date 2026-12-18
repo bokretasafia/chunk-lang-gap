@@ -1,6 +1,7 @@
 """Sentence-aware chunkers: token windows, character windows, article/section units."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from .config import ARTICLE_CAP, MAX_SEQ
@@ -17,6 +18,65 @@ class Chunk:
     text: str
     n_tokens: int
     article: str | None = None
+
+
+MIN_CHUNK_TOKENS = 16
+
+
+def _balanced_ranges(n: int, max_size: int) -> list[tuple[int, int]]:
+    """Split n items into the fewest pieces of <= max_size, as equal as possible."""
+    if n <= max_size:
+        return [(0, n)]
+    k = -(-n // max_size)
+    base, extra = divmod(n, k)
+    out, i = [], 0
+    for j in range(k):
+        step = base + (1 if j < extra else 0)
+        out.append((i, i + step))
+        i += step
+    return out
+
+
+def _merge_tiny(chunks, tok, unit: str, min_tokens: int = MIN_CHUNK_TOKENS):
+    """Drop punctuation-only chunks; merge chunks shorter than min_tokens into a neighbour."""
+    keep = [c for c in chunks if re.search(r"\w", c.text)]
+    if not keep:
+        return keep
+    forward = unit.startswith("article")
+
+    def join(a, b, label):
+        t = a.text + ("\n" if forward else " ") + b.text
+        return Chunk(a.doc_id, a.lang, a.corpus, t, _token_len(tok, t), label)
+
+    out = []
+    if forward:                                   # label-only / heading-only -> next chunk
+        pending = None
+        for c in keep:
+            if pending is not None:
+                if pending.n_tokens + c.n_tokens <= TOKEN_CAP:
+                    c = join(pending, c, c.article)
+                else:
+                    out.append(pending)
+                pending = None
+            if c.n_tokens < min_tokens:
+                pending = c
+            else:
+                out.append(c)
+        if pending is not None:
+            if out and out[-1].n_tokens + pending.n_tokens <= TOKEN_CAP:
+                out[-1] = join(out[-1], pending, out[-1].article)
+            else:
+                out.append(pending)
+        return out
+    for c in keep:                                # windows: tiny chunk -> previous chunk
+        if out and c.n_tokens < min_tokens and out[-1].n_tokens + c.n_tokens <= TOKEN_CAP:
+            out[-1] = join(out[-1], c, out[-1].article)
+        else:
+            out.append(c)
+    if len(out) > 1 and out[0].n_tokens < min_tokens and out[0].n_tokens + out[1].n_tokens <= TOKEN_CAP:
+        out[1] = join(out[0], out[1], out[1].article)
+        out = out[1:]
+    return out
 
 
 def _pack(sents, size_of, max_size, overlap_size, split_long):
@@ -74,7 +134,7 @@ def chunk_by_tokens(text: str, tok, max_tokens: int, overlap: float) -> list[str
 
     def split_long(s: str) -> list[str]:
         ids = tok.encode(s, add_special_tokens=False)
-        return [tok.decode(ids[i:i + max_tokens]) for i in range(0, len(ids), max_tokens)]
+        return [tok.decode(ids[a:b]) for a, b in _balanced_ranges(len(ids), max_tokens)]
 
     return _pack(sents, lambda s: _token_len(tok, s), max_tokens,
                  int(overlap * max_tokens), split_long)
@@ -84,7 +144,7 @@ def chunk_by_chars(text: str, tok, max_chars: int, overlap: float) -> list[str]:
     sents = split_sentences(normalize_text(text))
 
     def split_long(s: str) -> list[str]:
-        return [s[i:i + max_chars] for i in range(0, len(s), max_chars)]
+        return [s[a:b] for a, b in _balanced_ranges(len(s), max_chars)]
 
     texts = _pack(sents, len, max_chars, int(overlap * max_chars), split_long)
     # a character window can still exceed the encoder's limit for Arabic
@@ -99,8 +159,8 @@ def _enforce_token_cap(texts: list[str], tok, cap: int) -> list[str]:
             out.append(t)
             continue
         ids = tok.encode(t, add_special_tokens=False)
-        for i in range(0, len(ids), cap):
-            out.append(tok.decode(ids[i:i + cap]))
+        for a, b in _balanced_ranges(len(ids), cap):
+            out.append(tok.decode(ids[a:b]))
     return out
 
 
@@ -131,7 +191,33 @@ def _blocks(text: str) -> list[tuple[str | None, str]]:
     return blocks or [(None, normalize_text(text))]
 
 
-def chunk_by_article(text: str, tok, cap: int = ARTICLE_CAP) -> list[tuple[str, str | None]]:
+def _is_heading_only(body: str) -> bool:
+    lines = [ln for ln in body.split("\n") if ln.strip()]
+    return bool(lines) and all(ln.lstrip().startswith("#") for ln in lines)
+
+
+def _merge_heading_only(blocks):
+    """Attach heading-only blocks (chapter / part titles) to the block that follows,
+    so they stop being tiny stand-alone chunks. The following block keeps its label."""
+    out, carry = [], []
+    for label, body in blocks:
+        if _is_heading_only(body):
+            carry.append(body)
+            continue
+        if carry:
+            body = "\n".join(carry + [body])
+            carry = []
+        out.append((label, body))
+    if carry:
+        if out:
+            out[-1] = (out[-1][0], out[-1][1] + "\n" + "\n".join(carry))
+        else:
+            out.append((None, "\n".join(carry)))
+    return out
+
+
+def chunk_by_article(text: str, tok, cap: int = ARTICLE_CAP,
+                     merge_headings: bool = False) -> list[tuple[str, str | None]]:
     """Returns (chunk_text, article_label) pairs. Overlap is not applied to semantic units.
 
     Article numbers repeat within a decree (main law plus annexes), so labels are
@@ -139,7 +225,8 @@ def chunk_by_article(text: str, tok, cap: int = ARTICLE_CAP) -> list[tuple[str, 
     """
     out: list[tuple[str, str | None]] = []
     seen: dict[str, int] = {}
-    for label, body in _blocks(text):
+    blocks = _merge_heading_only(_blocks(text)) if merge_headings else _blocks(text)
+    for label, body in blocks:
         if label is not None:
             n = seen.get(label, 0) + 1
             seen[label] = n
@@ -165,6 +252,9 @@ def make_chunks(doc: dict, unit: str, size: int, overlap: float, tok) -> list[Ch
     elif unit == "article":
         for t, lab in chunk_by_article(text, tok, size or ARTICLE_CAP):
             out.append(Chunk(doc_id, lang, corpus, t, _token_len(tok, t), lab))
+    elif unit == "article_m":
+        for t, lab in chunk_by_article(text, tok, size or ARTICLE_CAP, merge_headings=True):
+            out.append(Chunk(doc_id, lang, corpus, t, _token_len(tok, t), lab))
     else:
         raise ValueError(f"unknown unit {unit!r}")
-    return out
+    return _merge_tiny(out, tok, unit)
