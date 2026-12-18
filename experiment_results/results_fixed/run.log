@@ -1,0 +1,186 @@
+nohup: ignoring input
+Token indices sequence length is longer than the specified maximum sequence length for this model (591 > 512). Running this sequence through the model will result in indexing errors
+[legal/en/e5-large] token size=64 ov=0.0 chunks=36735 21s
+[legal/en/e5-large] token size=64 ov=0.2 chunks=36790 24s
+[legal/en/e5-large] token size=128 ov=0.0 chunks=16514 18s
+[legal/en/e5-large] token size=128 ov=0.2 chunks=16521 21s
+[legal/en/e5-large] token size=256 ov=0.0 chunks=7473 17s
+[legal/en/e5-large] token size=256 ov=0.2 chunks=7473 20s
+[legal/en/e5-large] token size=448 ov=0.0 chunks=4121 18s
+[legal/en/e5-large] token size=448 ov=0.2 chunks=4121 20s
+[legal/en/e5-large] char size=240 ov=0.0 chunks=44312 21s
+[legal/en/e5-large] char size=240 ov=0.2 chunks=44386 21s
+[legal/en/e5-large] char size=480 ov=0.0 chunks=20538 18s
+[legal/en/e5-large] char size=480 ov=0.2 chunks=20545 18s
+[legal/en/e5-large] char size=960 ov=0.0 chunks=9103 17s
+[legal/en/e5-large] char size=960 ov=0.2 chunks=9104 18s
+[legal/en/e5-large] char size=1600 ov=0.0 chunks=5224 17s
+[legal/en/e5-large] char size=1600 ov=0.2 chunks=5231 20s
+[legal/en/e5-large] article size=448 ov=0.0 chunks=12067 18s
+[legal/en/e5-large] article_m size=448 ov=0.0 chunks=11704 18s
+wrote results_fixed/results_legal_en_e5-large.parquet rows=21276 in 355s
+Token indices sequence length is longer than the specified maximum sequence length for this model (591 > 512). Running this sequence through the model will result in indexing errors
+[legal/en/bge-m3] token size=64 ov=0.0 chunks=36735 19s
+[legal/en/bge-m3] token size=64 ov=0.2 chunks=36790 22s
+[legal/en/bge-m3] token size=128 ov=0.0 chunks=16514 16s
+[legal/en/bge-m3] token size=128 ov=0.2 chunks=16521 18s
+[legal/en/bge-m3] token size=256 ov=0.0 chunks=7473 16s
+[legal/en/bge-m3] token size=256 ov=0.2 chunks=7473 18s
+[legal/en/bge-m3] token size=448 ov=0.0 chunks=4121 16s
+[legal/en/bge-m3] token size=448 ov=0.2 chunks=4121 18s
+[legal/en/bge-m3] char size=240 ov=0.0 chunks=44312 19s
+[legal/en/bge-m3] char size=240 ov=0.2 chunks=44386 19s
+[legal/en/bge-m3] char size=480 ov=0.0 chunks=20538 16s
+[legal/en/bge-m3] char size=480 ov=0.2 chunks=20545 17s
+[legal/en/bge-m3] char size=960 ov=0.0 chunks=9103 15s
+[legal/en/bge-m3] char size=960 ov=0.2 chunks=9104 16s
+[legal/en/bge-m3] char size=1600 ov=0.0 chunks=5224 15s
+[legal/en/bge-m3] char size=1600 ov=0.2 chunks=5231 17s
+[legal/en/bge-m3] article size=448 ov=0.0 chunks=12067 16s
+[legal/en/bge-m3] article_m size=448 ov=0.0 chunks=11704 16s
+wrote results_fixed/results_legal_en_bge-m3.parquet rows=21276 in 320s
+[legal/ar/e5-large] token size=64 ov=0.0 chunks=33156 20s
+[legal/ar/e5-large] token size=64 ov=0.2 chunks=33200 23s
+[legal/ar/e5-large] token size=128 ov=0.0 chunks=15144 17s
+[legal/ar/e5-large] token size=128 ov=0.2 chunks=15148 19s
+[legal/ar/e5-large] token size=256 ov=0.0 chunks=6838 16s
+[legal/ar/e5-large] token size=256 ov=0.2 chunks=6838 18s
+[legal/ar/e5-large] token size=448 ov=0.0 chunks=3770 17s
+Token indices sequence length is longer than the specified maximum sequence length for this model (527 > 512). Running this sequence through the model will result in indexing errors
+[legal/ar/e5-large] token size=448 ov=0.2 chunks=3770 19s
+[legal/ar/e5-large] char size=240 ov=0.0 chunks=30522 18s
+[legal/ar/e5-large] char size=240 ov=0.2 chunks=30581 19s
+[legal/ar/e5-large] char size=480 ov=0.0 chunks=13734 16s
+[legal/ar/e5-large] char size=480 ov=0.2 chunks=13740 17s
+[legal/ar/e5-large] char size=960 ov=0.0 chunks=6232 16s
+[legal/ar/e5-large] char size=960 ov=0.2 chunks=6232 18s
+[legal/ar/e5-large] char size=1600 ov=0.0 chunks=3740 16s
+[legal/ar/e5-large] char size=1600 ov=0.2 chunks=5406 19s
+[legal/ar/e5-large] article size=448 ov=0.0 chunks=12281 17s
+[legal/ar/e5-large] article_m size=448 ov=0.0 chunks=11943 17s
+wrote results_fixed/results_legal_ar_e5-large.parquet rows=21276 in 332s
+[legal/ar/bge-m3] token size=64 ov=0.0 chunks=33156 18s
+[legal/ar/bge-m3] token size=64 ov=0.2 chunks=33200 20s
+[legal/ar/bge-m3] token size=128 ov=0.0 chunks=15144 15s
+[legal/ar/bge-m3] token size=128 ov=0.2 chunks=15148 17s
+[legal/ar/bge-m3] token size=256 ov=0.0 chunks=6838 14s
+[legal/ar/bge-m3] token size=256 ov=0.2 chunks=6838 17s
+[legal/ar/bge-m3] token size=448 ov=0.0 chunks=3770 15s
+Token indices sequence length is longer than the specified maximum sequence length for this model (527 > 512). Running this sequence through the model will result in indexing errors
+[legal/ar/bge-m3] token size=448 ov=0.2 chunks=3770 17s
+[legal/ar/bge-m3] char size=240 ov=0.0 chunks=30522 16s
+[legal/ar/bge-m3] char size=240 ov=0.2 chunks=30581 17s
+[legal/ar/bge-m3] char size=480 ov=0.0 chunks=13734 14s
+[legal/ar/bge-m3] char size=480 ov=0.2 chunks=13740 15s
+[legal/ar/bge-m3] char size=960 ov=0.0 chunks=6232 14s
+[legal/ar/bge-m3] char size=960 ov=0.2 chunks=6232 16s
+[legal/ar/bge-m3] char size=1600 ov=0.0 chunks=3740 14s
+[legal/ar/bge-m3] char size=1600 ov=0.2 chunks=5406 17s
+[legal/ar/bge-m3] article size=448 ov=0.0 chunks=12281 16s
+[legal/ar/bge-m3] article_m size=448 ov=0.0 chunks=11943 15s
+wrote results_fixed/results_legal_ar_bge-m3.parquet rows=21276 in 298s
+wrote results_fixed/summary.md, interaction rows=168
+loaded rows=85104 test=67824
+# Re-analysis of existing shards (test split)
+
+- interaction rows: 504
+
+## Cross-language DiD (ar docs - en docs)
+
+| grid | family | tests | p<.05 | Holm p<.05 |
+|---|---|---|---|---|
+| fixed0 | all | 168 | 29 | 5 |
+| fixed0 | primary | 72 | 9 | 1 |
+| selected | all | 168 | 32 | 6 |
+| selected | primary | 72 | 10 | 1 |
+
+## Same-language contrast (ar/ar - en/en)
+
+| grid | family | tests | p<.05 | Holm p<.05 |
+|---|---|---|---|---|
+| fixed0 | all | 84 | 13 | 1 |
+| fixed0 | primary | 36 | 5 | 0 |
+| selected | all | 84 | 13 | 2 |
+| selected | primary | 36 | 5 | 1 |
+
+## Top Holm-significant cross-language effects (selected grid)
+
+| model    | unit   | query_lang   | metric   |   size_a |   size_b |   gap_a |   gap_b |     did |   ci_lo |   ci_hi |      p |   p_holm_all |   p_holm_primary |
+|:---------|:-------|:-------------|:---------|---------:|---------:|--------:|--------:|--------:|--------:|--------:|-------:|-------------:|-----------------:|
+| e5-large | char   | en           | rr       |      480 |      960 |  0.0184 | -0.0462 | -0.0648 | -0.1005 | -0.0304 | 0.0002 |       0.0328 |           0.0144 |
+
+## Same-language interactions (selected grid, raw p<.05)
+
+| model    | unit   | metric   |   size_a |   size_b |   gap_a |   gap_b |     did |   ci_lo |   ci_hi |      p |   p_holm_all |   p_holm_primary |
+|:---------|:-------|:---------|---------:|---------:|--------:|--------:|--------:|--------:|--------:|-------:|-------------:|-----------------:|
+| bge-m3   | char   | hit5     |      240 |      480 |  0.1614 |  0.0977 | -0.0642 | -0.1047 | -0.0264 | 0.0007 |       0.0574 |           0.0252 |
+| bge-m3   | char   | ndcg10   |      240 |      480 |  0.5969 |  0.5129 | -0.0843 | -0.1667 | -0.0066 | 0.033  |       1      |         nan      |
+| bge-m3   | token  | cov2000  |       64 |      128 |  0.0297 |  0.0679 |  0.0381 |  0.0083 |  0.067  | 0.0155 |       1      |         nan      |
+| e5-large | char   | cov2000  |      480 |      960 |  0.017  | -0.0212 | -0.038  | -0.0674 | -0.0091 | 0.0123 |       0.9471 |         nan      |
+| e5-large | char   | cov512   |      480 |      960 |  0.0212 | -0.0722 | -0.0921 | -0.1405 | -0.0413 | 0.0005 |       0.0415 |         nan      |
+| e5-large | char   | cov512   |      960 |     1600 | -0.0722 |  0.0318 |  0.1024 |  0.0378 |  0.1631 | 0.0026 |       0.208  |         nan      |
+| e5-large | char   | hit5     |      480 |      960 |  0.0488 | -0.0021 | -0.0507 | -0.086  | -0.0135 | 0.0104 |       0.8216 |           0.3536 |
+| e5-large | char   | ndcg10   |      480 |      960 |  0.367  |  0.1518 | -0.2142 | -0.3042 | -0.1209 | 0.0001 |       0.0084 |         nan      |
+| e5-large | char   | rr       |      480 |      960 |  0.0606 |  0.0173 | -0.0432 | -0.0818 | -0.005  | 0.0279 |       1      |           0.9207 |
+| e5-large | token  | cov512   |      128 |      256 |  0.051  | -0.0021 | -0.0528 | -0.0911 | -0.0136 | 0.0105 |       0.8216 |         nan      |
+| e5-large | token  | hit10    |      128 |      256 |  0.0212 | -0.0064 | -0.0273 | -0.0535 | -0.002  | 0.0456 |       1      |         nan      |
+| e5-large | token  | hit5     |      128 |      256 |  0.0531 | -0.0021 | -0.0548 | -0.0882 | -0.0211 | 0.0025 |       0.2025 |           0.0875 |
+| e5-large | token  | rr       |      128 |      256 |  0.0465 |  0.0106 | -0.0359 | -0.0696 | -0.004  | 0.0288 |       1      |           0.9216 |
+
+wrote results_fixed/reanalysis/fig_gap_token.png
+wrote results_fixed/reanalysis/fig_gap_char.png
+done: results_fixed/reanalysis
+Token indices sequence length is longer than the specified maximum sequence length for this model (591 > 512). Running this sequence through the model will result in indexing errors
+docs=376 tokenizer=intfloat/multilingual-e5-large
+# Chunk diagnostics
+
+- docs: 376 (legal)
+- tokenizer: intfloat/multilingual-e5-large
+- encoder cap (re-split threshold): 504 tokens
+
+## Sentence lengths per language
+
+| lang   |   n_docs |   n_sents |   chars_mean |   chars_median |   chars_p90 |   chars_max |   tok_mean |   tok_median |   tok_p90 |   tok_max |   pct_sents_gt_128tok |   pct_sents_gt_256tok |   pct_sents_gt_448tok |   pct_sents_gt_480char |   pct_sents_gt_960char |   pct_sents_gt_1600char |
+|:-------|---------:|----------:|-------------:|---------------:|------------:|------------:|-----------:|-------------:|----------:|----------:|----------------------:|----------------------:|----------------------:|-----------------------:|-----------------------:|------------------------:|
+| ar     |      188 |     70310 |        76.13 |             44 |         201 |         784 |      22.16 |           12 |        58 |       311 |                  0.4  |                  0    |                     0 |                   0.23 |                   0    |                       0 |
+| en     |      188 |     69323 |       110.17 |             78 |         265 |        2330 |      24.65 |           18 |        58 |       591 |                  0.36 |                  0.03 |                     0 |                   0.86 |                   0.05 |                       0 |
+
+## Chunk statistics per config
+
+| lang   | unit    |   size |   overlap |   n_chunks |   chunks_per_doc |   tok_mean |   tok_p10 |   tok_median |   tok_p90 |   tok_max |   chars_mean |   pct_tiny |   pct_lt_32 |   raw_slice_pieces |   windows_over_cap |
+|:-------|:--------|-------:|----------:|-----------:|-----------------:|-----------:|----------:|-------------:|----------:|----------:|-------------:|-----------:|------------:|-------------------:|-------------------:|
+| ar     | token   |     64 |       0   |      33156 |           176.36 |      47.02 |      33   |           47 |        62 |        79 |       162.62 |          0 |        7.09 |               5303 |                nan |
+| en     | token   |     64 |       0   |      36735 |           195.4  |      46.53 |      33   |           47 |        62 |        79 |       208.79 |          0 |        8.1  |               5162 |                nan |
+| ar     | token   |     64 |       0.2 |      33200 |           176.6  |      48.96 |      34   |           49 |        64 |        90 |       169.62 |          0 |        6.1  |               5303 |                nan |
+| en     | token   |     64 |       0.2 |      36790 |           195.69 |      48.07 |      33   |           48 |        64 |        90 |       214.77 |          0 |        7.23 |               5162 |                nan |
+| ar     | token   |    128 |       0   |      15144 |            80.55 |     102.88 |      71   |          109 |       126 |       140 |       357.11 |          0 |        0.57 |                284 |                nan |
+| en     | token   |    128 |       0   |      16514 |            87.84 |     103.48 |      73   |          109 |       126 |       142 |       465.64 |          0 |        0.47 |                248 |                nan |
+| ar     | token   |    128 |       0.2 |      15148 |            80.57 |     109.96 |      76   |          115 |       137 |       155 |       382.37 |          0 |        0.32 |                284 |                nan |
+| en     | token   |    128 |       0.2 |      16521 |            87.88 |     110.42 |      78   |          115 |       136 |       162 |       495.15 |          0 |        0.3  |                248 |                nan |
+| ar     | token   |    256 |       0   |       6838 |            36.37 |     227.85 |     194   |          237 |       254 |       256 |       792.09 |          0 |        0.38 |                  1 |                nan |
+| en     | token   |    256 |       0   |       7473 |            39.75 |     228.68 |     198   |          237 |       254 |       256 |      1030.22 |          0 |        0.13 |                 20 |                nan |
+| ar     | token   |    256 |       0.2 |       6838 |            36.37 |     253.39 |     211   |          256 |       293 |       307 |       881.75 |          0 |        0.03 |                  1 |                nan |
+| en     | token   |    256 |       0.2 |       7473 |            39.75 |     254.86 |     215   |          259 |       293 |       307 |      1147.16 |          0 |        0.03 |                 20 |                nan |
+| ar     | token   |    448 |       0   |       3770 |            20.05 |     413.27 |     381   |          428 |       446 |       448 |      1437.51 |          0 |        0.21 |                  0 |                nan |
+| en     | token   |    448 |       0   |       4121 |            21.92 |     414.69 |     384   |          428 |       446 |       448 |      1869.04 |          0 |        0.22 |                  1 |                nan |
+| ar     | token   |    448 |       0.2 |       3770 |            20.05 |     473.98 |     421   |          489 |       523 |       537 |      1649.06 |          0 |        0    |                  0 |                nan |
+| en     | token   |    448 |       0.2 |       4121 |            21.92 |     476.93 |     427   |          491 |       522 |       537 |      2148.55 |          0 |        0    |                  1 |                nan |
+| ar     | char    |    240 |       0   |      30522 |           162.35 |      51.17 |      34   |           51 |        69 |       106 |       176.82 |          0 |        6.57 |               8559 |                  0 |
+| en     | char    |    240 |       0   |      44312 |           235.7  |      38.78 |      26   |           38 |        52 |        94 |       173.13 |          0 |       26.67 |              18853 |                  0 |
+| ar     | char    |    240 |       0.2 |      30581 |           162.66 |      53.54 |      35   |           53 |        72 |       113 |       185.12 |          0 |        5.42 |               8559 |                  0 |
+| en     | char    |    240 |       0.2 |      44386 |           236.1  |      40.01 |      27   |           39 |        54 |        99 |       177.66 |          0 |       23.38 |              18853 |                  0 |
+| ar     | char    |    480 |       0   |      13734 |            73.05 |     113.45 |      79   |          118 |       141 |       183 |       393.89 |          0 |        0.63 |                322 |                  0 |
+| en     | char    |    480 |       0   |      20538 |           109.24 |      83.24 |      56   |           86 |       107 |       175 |       374.26 |          0 |        1.08 |               1236 |                  0 |
+| ar     | char    |    480 |       0.2 |      13740 |            73.09 |     121.93 |      85   |          125 |       154 |       212 |       423.55 |          0 |        0.27 |                322 |                  0 |
+| en     | char    |    480 |       0.2 |      20545 |           109.28 |      88.59 |      59   |           91 |       115 |       195 |       396.2  |          0 |        0.79 |               1236 |                  0 |
+| ar     | char    |    960 |       0   |       6232 |            33.15 |     250    |     210   |          255 |       287 |       350 |       869.22 |          0 |        0.32 |                  0 |                  0 |
+| en     | char    |    960 |       0   |       9103 |            48.42 |     187.74 |     153   |          192 |       218 |       326 |       845.58 |          0 |        0.19 |                 69 |                  0 |
+| ar     | char    |    960 |       0.2 |       6232 |            33.15 |     279.66 |     229.1 |          284 |       329 |       424 |       972.26 |          0 |        0    |                  0 |                  0 |
+| en     | char    |    960 |       0.2 |       9104 |            48.43 |     206.72 |     167   |          209 |       246 |       364 |       928.5  |          0 |        0.02 |                 69 |                  0 |
+| ar     | char    |   1600 |       0   |       3740 |            19.89 |     416.58 |     329.9 |          435 |       476 |       504 |      1448.98 |          0 |        0.35 |                  0 |                114 |
+| en     | char    |   1600 |       0   |       5224 |            27.79 |     327.13 |     289   |          333 |       368 |       456 |      1474.2  |          0 |        0.11 |                  6 |                  0 |
+| ar     | char    |   1600 |       0.2 |       5406 |            28.76 |     330.75 |     256   |          278 |       485 |       504 |      1148.46 |          0 |        0    |                  0 |               1779 |
+| en     | char    |   1600 |       0.2 |       5231 |            27.82 |     371.51 |     318   |          378 |       423 |       493 |      1671.77 |          0 |        0    |                  6 |                  6 |
+| ar     | article |    448 |       0   |      12281 |            65.32 |     126.86 |      30   |           89 |       293 |       462 |       442.19 |          0 |       11.08 |                  0 |                nan |
+| en     | article |    448 |       0   |      12067 |            64.19 |     141.62 |      38   |          104 |       323 |       461 |       639.16 |          0 |        6.45 |                  1 |                nan |
+
