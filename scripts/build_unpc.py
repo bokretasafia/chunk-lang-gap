@@ -1233,17 +1233,21 @@ class ApiBackend(LLMBackend):
 
 
 class HFBackend(LLMBackend):
-    """Local transformers backend: bf16, left padding, chat template, OOM batch-size back-off.
+    """Local transformers backend: bf16 (or 4-bit NF4), left padding, chat template, OOM batch-size back-off.
 
     Weights are loaded lazily on first use and only one model stays on the GPU: loading a model
     unloads every other live HFBackend (generator + verifier in bf16 exceed a 47GB MIG slice).
+    load_in_4bit=True quantises linear layers with bitsandbytes NF4 so 7B-class models need ~5-7 GB,
+    for pods whose MIG slice is shared and has too little free memory for the 14B/12B bf16 pair.
     """
     kind = "hf"
     _live: dict = {}
 
-    def __init__(self, model_id: str, dtype: str = "bfloat16", batch_size: int = 8):
+    def __init__(self, model_id: str, dtype: str = "bfloat16", batch_size: int = 8,
+                 load_in_4bit: bool = False):
         super().__init__(model_id)
         self.dtype_name = dtype
+        self.load_in_4bit = bool(load_in_4bit)
         self.batch_size = max(1, int(batch_size))
         self.batch_size_changes: list = []
         self._model = None
@@ -1269,17 +1273,32 @@ class HFBackend(LLMBackend):
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
         free_b, total_b = torch.cuda.mem_get_info()
-        print(f"[hf] loading {self.model_id} ({self.dtype_name}, batch_size={self.batch_size}) on "
+        mode = f"{self.dtype_name}, 4bit-nf4" if self.load_in_4bit else self.dtype_name
+        print(f"[hf] loading {self.model_id} ({mode}, batch_size={self.batch_size}) on "
               f"{torch.cuda.get_device_name(0)}: {total_b / 1024 ** 3:.1f} GB total, "
               f"{free_b / 1024 ** 3:.1f} GB free", flush=True)
+        if self.load_in_4bit and free_b < 6 * 1024 ** 3:
+            print(f"WARNING: only {free_b / 1024 ** 3:.1f} GB GPU memory free; a 4-bit 7B model needs "
+                  f"~5-7 GB and may still OOM if another tenant shares the slice", flush=True)
         from transformers import AutoModelForCausalLM, AutoTokenizer
         t0 = time.time()
         tok = AutoTokenizer.from_pretrained(self.model_id)
         tok.padding_side = "left"
         if tok.pad_token is None:
             tok.pad_token = tok.eos_token
-        model = AutoModelForCausalLM.from_pretrained(self.model_id, torch_dtype=getattr(torch, self.dtype_name))
-        model.to("cuda")
+        if self.load_in_4bit:
+            import importlib.util
+            if importlib.util.find_spec("bitsandbytes") is None:
+                raise SystemExit("--load-in-4bit needs bitsandbytes: pip install --user bitsandbytes==0.46.1")
+            from transformers import BitsAndBytesConfig
+            bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                     bnb_4bit_compute_dtype=getattr(torch, self.dtype_name),
+                                     bnb_4bit_use_double_quant=True)
+            model = AutoModelForCausalLM.from_pretrained(self.model_id, quantization_config=bnb,
+                                                         device_map={"": 0})
+        else:
+            model = AutoModelForCausalLM.from_pretrained(self.model_id, torch_dtype=getattr(torch, self.dtype_name))
+            model.to("cuda")
         model.eval()
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -1289,8 +1308,9 @@ class HFBackend(LLMBackend):
         self._device = torch.device("cuda")
         self.use_chat = bool(getattr(tok, "chat_template", None))
         LOAD_STATS[self.model_id] = round(LOAD_STATS.get(self.model_id, 0.0) + secs, 2)
-        print(f"[hf] loaded {self.model_id} in {secs:.1f} s; weights {torch.cuda.memory_allocated() / 1024 ** 3:.1f} GB; "
-              f"pad_token={tok.pad_token!r} padding_side={tok.padding_side}", flush=True)
+        print(f"[hf] loaded {self.model_id} in {secs:.1f} s; weights {torch.cuda.memory_allocated() / 1024 ** 3:.1f} GB"
+              + (" (4-bit NF4)" if self.load_in_4bit else "")
+              + f"; pad_token={tok.pad_token!r} padding_side={tok.padding_side}", flush=True)
         record_gpu_memory(self.model_id, torch)
         HFBackend._live[self.model_id] = self
 
@@ -1352,7 +1372,10 @@ class HFBackend(LLMBackend):
             try:
                 res, secs = self._run_batch(batch, temperature, max_new_tokens)
             except RuntimeError as e:
-                if "out of memory" not in str(e).lower():
+                msg = str(e).lower()
+                # torch 2.5's OOM diagnostic on MIG can raise an NVML/CUDACachingAllocator assert
+                # instead of "CUDA out of memory"; treat it as OOM so the batch back-off applies.
+                if "out of memory" not in msg and "nvml_success" not in msg:
                     raise
                 del e
                 torch.cuda.empty_cache()
@@ -1436,7 +1459,8 @@ def make_backend(args):
     if args.backend == "api":
         base = args.api_base or os.environ.get("UNPC_API_BASE", "https://api.openai.com/v1")
         return ApiBackend(args.gen_model, base, args.api_key_env, workers=args.workers)
-    return HFBackend(args.gen_model, dtype=args.dtype, batch_size=args.batch_size)
+    return HFBackend(args.gen_model, dtype=args.dtype, batch_size=args.batch_size,
+                     load_in_4bit=bool(getattr(args, "load_in_4bit", False)))
 
 
 def run_structured(backend: LLMBackend, prompts: list[str], validator, temperature: float,
@@ -1732,6 +1756,7 @@ def build_smoke_summary(args, out_dir: Path, t_start: float, rounds_run: int, n_
         )
     summary = dict(
         finished_at=time.strftime("%Y-%m-%dT%H:%M:%S"), limit_docs=int(args.limit_docs),
+        dtype=args.dtype, load_in_4bit=bool(getattr(args, "load_in_4bit", False)),
         rounds_run=rounds_run, n_kept=n_kept, n_generate_candidates=n_gen_candidates,
         n_passed_local_checks=n_checkable,
         keep_rate_of_generated_candidates=round(keep_rate, 4) if keep_rate is not None else None,
@@ -1745,6 +1770,8 @@ def build_smoke_summary(args, out_dir: Path, t_start: float, rounds_run: int, n_
     (out_dir / "smoke_summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print("\n=== SMOKE SUMMARY (limit-docs=%s, rounds=%s) ===" % (args.limit_docs, rounds_run), flush=True)
+    if getattr(args, "load_in_4bit", False):
+        print("mode: 4-bit NF4 (bitsandbytes)", flush=True)
     g = GPU_INFO
     print(f"GPU: {g.get('name')} total {g.get('total_gb')} GB; peak per model: {g.get('by_model')}", flush=True)
     print(f"model load seconds: {dict(LOAD_STATS)}", flush=True)
@@ -1790,6 +1817,9 @@ def run_questions(args):
     verify_model_name = "stub" if args.backend == "stub" else (args.verify_model or args.gen_model)
     if args.backend == "hf":
         check_hf_models(gen_model_name, verify_model_name)
+    if getattr(args, "load_in_4bit", False):
+        print("4-BIT MODE: linear layers quantised to NF4 (bitsandbytes); intended for 7B-class models "
+              "on a shared/thin MIG slice", flush=True)
 
     backend = make_backend(args)
     verify_backend = backend if verify_model_name == gen_model_name else make_backend_verify(args, verify_model_name)
@@ -2063,6 +2093,7 @@ def run_questions(args):
         finished_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
         runtime_seconds=round(time.time() - t_start, 1),
         backend=args.backend, gen_model=gen_model_name, verify_model=verify_model_name,
+        dtype=args.dtype, load_in_4bit=bool(getattr(args, "load_in_4bit", False)),
         prompt_version=PROMPT_VERSION, temperature_gen=args.temperature_gen,
         target=args.target, max_rounds=args.max_rounds, rounds_run=rounds_run,
         limit_docs=int(args.limit_docs or 0), smoke=smoke,
@@ -2090,7 +2121,8 @@ def make_backend_verify(args, verify_model: str):
     if args.backend == "api":
         base = args.api_base or os.environ.get("UNPC_API_BASE", "https://api.openai.com/v1")
         return ApiBackend(verify_model, base, args.api_key_env, workers=args.workers)
-    return HFBackend(verify_model, dtype=args.dtype, batch_size=args.batch_size)
+    return HFBackend(verify_model, dtype=args.dtype, batch_size=args.batch_size,
+                     load_in_4bit=bool(getattr(args, "load_in_4bit", False)))
 
 
 def _read_jsonl(path: Path):
@@ -2337,7 +2369,8 @@ def write_reports():
             if len(s):
                 lines.append(f"- {col}: n={len(s)}, median {s.median():.3f}, max {s.max():.3f}")
     lines += ["", "## LLM usage", "",
-              f"- backend: {run['backend']}; generator: {run['gen_model']}; verifier: {run['verify_model']}; "
+              f"- backend: {run['backend']}{' (4-bit NF4)' if run.get('load_in_4bit') else ''}; "
+              f"generator: {run['gen_model']}; verifier: {run['verify_model']}; "
               f"prompt_version: {run['prompt_version']}",
               f"- calls: {usage['calls']}; prompt tokens: {usage['prompt_tokens']:,}; "
               f"completion tokens: {usage['completion_tokens']:,}; total: {usage['total_tokens']:,}; "
@@ -2504,6 +2537,9 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--dtype", default="bfloat16")
+    ap.add_argument("--load-in-4bit", action="store_true",
+                    help="HF backend: load models with 4-bit NF4 quantization (bitsandbytes) so "
+                         "7B-class models need ~5-7 GB; for shared/thin MIG slices (needs bitsandbytes)")
     ap.add_argument("--target", type=int, default=TARGET_QUESTIONS)
     ap.add_argument("--max-rounds", type=int, default=ANCHOR_ROUNDS)
     ap.add_argument("--temperature-gen", type=float, default=0.7)
@@ -2516,6 +2552,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.limit_docs and args.limit_docs < 0:
         raise SystemExit("--limit-docs must be >= 0")
+    if args.load_in_4bit and args.backend != "hf":
+        raise SystemExit("--load-in-4bit only applies to --backend hf")
     ensure_dirs()
     if args.stage == "download":
         download_raw()
