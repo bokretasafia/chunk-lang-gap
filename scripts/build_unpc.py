@@ -1290,12 +1290,22 @@ class HFBackend(LLMBackend):
             import importlib.util
             if importlib.util.find_spec("bitsandbytes") is None:
                 raise SystemExit("--load-in-4bit needs bitsandbytes: pip install --user bitsandbytes==0.46.1")
+            if importlib.util.find_spec("accelerate") is None:
+                raise SystemExit("--load-in-4bit needs accelerate (for device_map): pip install --user accelerate==1.10.1")
             from transformers import BitsAndBytesConfig
             bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                                      bnb_4bit_compute_dtype=getattr(torch, self.dtype_name),
                                      bnb_4bit_use_double_quant=True)
-            model = AutoModelForCausalLM.from_pretrained(self.model_id, quantization_config=bnb,
-                                                         device_map={"": 0})
+            try:
+                model = AutoModelForCausalLM.from_pretrained(self.model_id, quantization_config=bnb,
+                                                             device_map={"": 0})
+            except RuntimeError as e:
+                msg = str(e).lower()
+                if "out of memory" in msg or "nvml_success" in msg:
+                    raise SystemExit(f"ERROR: not enough free GPU memory to load {self.model_id} in 4-bit "
+                                     f"(had {free_b / 1024 ** 3:.1f} GB free; need ~6-8 GB). Free the MIG "
+                                     f"slice or use smaller models, then rerun (cached calls are kept).") from None
+                raise
         else:
             model = AutoModelForCausalLM.from_pretrained(self.model_id, torch_dtype=getattr(torch, self.dtype_name))
             model.to("cuda")
