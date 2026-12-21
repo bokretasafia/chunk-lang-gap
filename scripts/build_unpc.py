@@ -10,9 +10,11 @@ Rule: an LLM may write QUESTIONS only. Documents come from the UN corpus.
 Stages (all deterministic and resumable; intermediates and the LLM cache live in data/unpc/):
   python scripts/build_unpc.py --stage corpus     # filters -> corpus.parquet, sentences.parquet
   python scripts/build_unpc.py --stage estimate   # anchor candidates + LLM call/token/hour estimate (no LLM calls)
-  python scripts/build_unpc.py --stage questions  # generate / adapt / verify with a cached LLM backend
-  python scripts/build_unpc.py --stage report     # qa.parquet, audit sheet, README_unpc.md, build_report.md
+  python scripts/build_unpc.py --stage questions  # generate / adapt / verify (v2) with a cached LLM backend
+  python scripts/build_unpc.py --stage report     # audit_sheet_unpc_v2.csv, README_unpc.md, build_report.md
 
+prompt_version v2: generator Qwen/Qwen2.5-14B-Instruct, verifier mistralai/Mistral-Nemo-Instruct-2407 (4-bit NF4
+on the MIG slice; no 7B fallback); the previous v1 qa.parquet is kept as qa_v1.parquet.
 Selection thresholds and question rules are documented in data/unpc/README_unpc.md.
 """
 from __future__ import annotations
@@ -25,6 +27,7 @@ import math
 import os
 import random
 import re
+import shutil
 import sys
 import threading
 import time
@@ -56,7 +59,10 @@ LID_URL = "https://dl.fbaipublicfiles.com/fasttext/supervised-models/lid.176.bin
 SEED = 20260418
 TOKENIZER_NAME = "intfloat/multilingual-e5-large"
 LID_MODEL_NAME = "lid.176.bin"
-PROMPT_VERSION = "unpc_q_v1"
+PROMPT_VERSION = "v2"
+REQUIRED_GEN_MODEL = "Qwen/Qwen2.5-14B-Instruct"
+REQUIRED_VERIFY_MODEL = "mistralai/Mistral-Nemo-Instruct-2407"
+FORBIDDEN_7B_MODELS = ("qwen/qwen2.5-7b-instruct", "mistralai/mistral-7b-instruct-v0.3")
 
 MIN_SENTENCES = 80
 MIN_TOKENS = 3000
@@ -78,19 +84,26 @@ FAMILIES = ("A", "S", "E", "other")
 ANCHORS_PER_QUARTILE = 2
 ANCHOR_TOK_LO, ANCHOR_TOK_HI = 12, 60
 CONTEXT_WINDOW = 3
-TARGET_QUESTIONS = 1000
+TARGET_QUESTIONS = 800
 MIN_DOCS_WITH_QUESTIONS = 250
 MAX_Q_PER_DOC = 6
 PROVENANCE_TOL = 0.05
-ANCHOR_ROUNDS = 3
+ANCHOR_ROUNDS = 4
 LID_MIN = 0.8
 WORD_COUNT_LO, WORD_COUNT_HI = 3, 25
+WORD_RATIO_LO, WORD_RATIO_HI = 0.5, 2.0
 OVERLAP_MAX = 0.30
+ANSWER_F1_MIN = 0.4
+YESNO_MAX_TOKENS = 24
 
 # LLM pricing / speed assumptions used only for the printed estimate
-EST_OUT_TOKENS = dict(fact=120, gen=170, adapt=90, verify=40)
+EST_OUT_TOKENS = dict(fact=120, generate=170, adapt=90, verify=40, same_answer=8, presupp=8,
+                      specific=8, fluency=8, backtrans=80, faithful=8)
 EST_SPEED_OUT_TOK_S = 550.0     # batched 14B-class model on a 47GB MIG slice
 EST_SPEED_PREFILL_TOK_S = 3000.0
+EST_FACT_BEARING_SHARE = 0.38   # v1 measured: ~590 generated candidates per round / 1574 round-0 local-pass anchors
+EST_V1_MEASURED = dict(gen_model="Qwen/Qwen2.5-7B-Instruct", verify_model="mistralai/Mistral-7B-Instruct-v0.3",
+                       calls=7300, seconds=9872.9, seconds_per_call=1.352, batch_size=4, load_in_4bit=True)
 
 
 def sha1_hex(s: str) -> str:
@@ -707,6 +720,8 @@ def config_dict() -> dict:
         provenance_tol=PROVENANCE_TOL, anchor_rounds=ANCHOR_ROUNDS,
         lid_model=LID_MODEL_NAME, lid_min=LID_MIN,
         word_count=[WORD_COUNT_LO, WORD_COUNT_HI], overlap_max=OVERLAP_MAX,
+        word_ratio_ar_en=[WORD_RATIO_LO, WORD_RATIO_HI], answer_f1_min=ANSWER_F1_MIN,
+        script_purity=True, deictic_filter=True, anchor_header_filter=True,
         prompt_version=PROMPT_VERSION,
     )
 
@@ -781,6 +796,144 @@ def is_preambular(text: str, lang: str) -> bool:
     if lang == "ar":
         return bool(PRE_AR_RE.match(t))
     return bool(PRE_EN_RE.match(t))
+
+
+# ---- v2 anchor rule: bare meeting headers / dates / places / list lead-ins ----
+_MONTHS_EN = r"(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+_WEEKDAYS_EN = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
+MEETING_EN_RE = re.compile(
+    r"^(?:held\s+(?:at|in|on)\b|"
+    r"the\s+(?:meeting|session)\s+(?:was\s+|is\s+)?(?:called to order|opened|commenced|resumed|adjourned|suspended|held)\b|"
+    r"the\s+(?:opening|closing|\d+(?:st|nd|rd|th))\s+(?:plenary\s+|substantive\s+)?(?:meeting|session)\b|"
+    r"(?:morning|afternoon|evening)\s+(?:meeting|session)\b)", re.I)
+DATE_ONLY_EN_RE = re.compile(
+    rf"^(?:{_WEEKDAYS_EN},?\s+)?(?:\d{{1,2}}\s+)?{_MONTHS_EN}\s+\d{{1,2}}(?:,)?\s+\d{{4}}"
+    rf"(?:,?\s*\d{{1,2}}[:.]\d{{2}}\s*(?:a\.?m\.?|p\.?m\.?)?)?\.?$", re.I)
+PLACE_DATE_EN_RE = re.compile(
+    rf"^(?:New York|Geneva|Vienna|Nairobi|Rome|Paris|Addis Ababa|Headquarters|United Nations Headquarters),?\s+"
+    rf"(?:\d{{1,2}}\s+)?{_MONTHS_EN}\s+\d{{4}}\.?$", re.I)
+AR_MONTHS = (r"(?:يناير|فبراير|مارس|أبريل|إبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر|"
+             r"كانون الثاني|شباط|آذار|نيسان|أيار|حزيران|تموز|آب|أيلول|تشرين الأول|تشرين الثاني|كانون الأول)")
+AR_HEADER_RE = re.compile(
+    r"^(?:افتتح(?:ت)?\s+(?:الجلسة|الاجتماع)|"
+    r"دُ?عي(?:ت)?\s+(?:الجلسة|الاجتماع)\s+إلى\s+النظام|"
+    r"عُ?قد(?:ت)?\s+(?:الجلسة|الاجتماع)|"
+    r"معقود(?:ة)?\s+(?:في|بـ)\s|"
+    r"بدأ(?:ت)?\s+(?:الجلسة|الاجتماع))")
+DATE_ONLY_AR_RE = re.compile(
+    rf"^(?:(?:الاثنين|الثلاثاء|الأربعاء|الخميس|الجمعة|السبت|الأحد)،?\s+)?"
+    rf"(?:(?:نيويورك|جنيف|فيينا|نيروبي|روما|باريس|أديس أبابا|المقر)،?\s+)?"
+    rf"(?:\d{{1,2}}\s+)?{AR_MONTHS}(?:/[^\s]+)?\s+\d{{4}}"
+    rf"(?:،?\s*(?:الساعة\s+)?\d{{1,2}}[:.]\d{{2}}(?:\s*(?:صباحا|صباحاً|مساء|مساءً))?)?\.?$")
+
+
+def is_anchor_header(text: str, lang: str) -> bool:
+    """v2: reject bare meeting headers/dates/places and list lead-ins ending with ':'."""
+    t = str(text).strip()
+    if not t:
+        return True
+    if t.endswith(":") or t.endswith("："):
+        return True
+    if lang == "ar":
+        return bool(AR_HEADER_RE.match(t) or DATE_ONLY_AR_RE.match(t))
+    return bool(MEETING_EN_RE.match(t) or DATE_ONLY_EN_RE.match(t) or PLACE_DATE_EN_RE.match(t))
+
+
+# ---- v2 deterministic script purity / deictic / answer agreement helpers ----
+AR_PUNCT = set("؟،؛.,:;-/()%\"'")
+_LATIN_RUN_RE = re.compile(r"[A-Za-z]+")
+_ACRONYM_RE = re.compile(r"[A-Z]{2,8}")
+
+
+def _is_ar_letter(ch: str) -> bool:
+    o = ord(ch)
+    return (0x0621 <= o <= 0x063A or 0x0641 <= o <= 0x064A or 0x066E <= o <= 0x066F
+            or 0x0671 <= o <= 0x06D3 or 0x06D5 <= o <= 0x06EF or 0x06FA <= o <= 0x06FF
+            or 0x0750 <= o <= 0x077F or 0x08A0 <= o <= 0x08FF)
+
+
+def _is_ar_diacritic(ch: str) -> bool:
+    o = ord(ch)
+    return (0x0610 <= o <= 0x061A or o == 0x0640 or 0x064B <= o <= 0x065F or o == 0x0670
+            or 0x06D6 <= o <= 0x06ED)
+
+
+def _is_any_digit(ch: str) -> bool:
+    o = ord(ch)
+    return ("0" <= ch <= "9") or (0x0660 <= o <= 0x0669) or (0x06F0 <= o <= 0x06F9)
+
+
+def script_purity_ok(text: str, lang: str) -> bool:
+    """v2 rule (f): strict script purity for the question in `lang`.
+
+    Arabic: Arabic letters/diacritics, digits (ASCII or Arabic-Indic), whitespace and the punctuation
+    ؟ ، ؛ . , : ; - / ( ) % " ' ; Latin only as standalone uppercase acronyms of 2-8 letters.
+    English: Latin letters (any Latin script letter), ASCII digits/punctuation and whitespace only;
+    no Arabic letters, CJK, Cyrillic, Thai, Greek, inverted punctuation or other non-ASCII characters.
+    """
+    s = str(text or "")
+    if not s.strip():
+        return False
+    if lang == "en":
+        has_latin = False
+        for ch in s:
+            if ch.isalpha():
+                if "LATIN" not in unicodedata.name(ch, ""):
+                    return False
+                has_latin = True
+            elif ch.isspace():
+                continue
+            elif 0x20 <= ord(ch) <= 0x7E:
+                continue
+            else:
+                return False
+        return has_latin
+    covered = set()
+    for m in _LATIN_RUN_RE.finditer(s):
+        a, b = m.start(), m.end()
+        before = s[a - 1] if a > 0 else " "
+        after = s[b] if b < len(s) else " "
+        if ((before.isspace() or before in AR_PUNCT) and (after.isspace() or after in AR_PUNCT)
+                and _ACRONYM_RE.fullmatch(m.group(0))):
+            covered.update(range(a, b))
+    has_ar = False
+    for i, ch in enumerate(s):
+        if ch.isspace() or _is_any_digit(ch) or ch in AR_PUNCT:
+            continue
+        if _is_ar_letter(ch):
+            has_ar = True
+            continue
+        if _is_ar_diacritic(ch):
+            continue
+        if i in covered:
+            continue
+        return False
+    return has_ar
+
+
+EN_DEICTIC_RE = re.compile(
+    r"(?i)\b(?:this|that|these|those)\b|\bthe\s+(?:document|report|resolution|study|paper)\b")
+AR_DEICTIC_RE = re.compile(
+    r"(?<![\w])(?:وب|ول|فب|فل|[وفبل])?(?:هذا|هذه|هذان|ذلك|تلك)(?![\w])"
+    r"|(?<![\w])(?:(?:[وفبك]?ال)|لل)(?:مذكور(?:ة)?|وثيقة|تقرير)(?![\w])")
+
+
+def is_deictic(text: str, lang: str) -> bool:
+    """v2 rule (g): reject English this/that/these/those/the document|report|resolution|study|paper
+    and Arabic هذا هذه هذان ذلك تلك المذكور الوثيقة التقرير (including common attached clitics)."""
+    if lang == "ar":
+        return bool(AR_DEICTIC_RE.search(str(text or "")))
+    return bool(EN_DEICTIC_RE.search(str(text or "")))
+
+
+def answer_token_f1(a: str, b: str, lang: str) -> float:
+    ta, tb = norm_tokens(a, lang), norm_tokens(b, lang)
+    if not ta or not tb:
+        return 0.0
+    common = sum((Counter(ta) & Counter(tb)).values())
+    if not common:
+        return 0.0
+    return 2.0 * common / (len(ta) + len(tb))
 
 
 def dev_test_split(doc_id: str, dev_frac: float = 0.2) -> str:
@@ -862,6 +1015,9 @@ def make_round_candidates(sel: dict, docs: dict, sent_tok: dict, round_idx: int,
             elif (is_preambular(docs[did]["ar"][i], "ar") or is_preambular(docs[did]["en"][i], "en")):
                 c["outcome"] = "rejected_preambular"
                 rejected.append(c)
+            elif (is_anchor_header(docs[did]["ar"][i], "ar") or is_anchor_header(docs[did]["en"][i], "en")):
+                c["outcome"] = "rejected_anchor_header"
+                rejected.append(c)
             else:
                 ok.append(c)
     return ok, rejected
@@ -885,7 +1041,9 @@ def prompt_fact(items: list[tuple[str, str]]) -> str:
         "a named entity (organisation, country, person, body, place), a number, a date, a decision, an "
         "obligation, a definition, or a specific action taken. A sentence is NOT fact-bearing if it is merely "
         "procedural, ceremonial, a heading, a list of speakers, a generic aspiration, or carries no specific "
-        "information.\n\n"
+        "information. Bare meeting headers, dates or places (for example \"Held at Headquarters, New York, "
+        "on ...\" or \"The meeting was called to order at ...\") and list lead-ins ending with ':' are NOT "
+        "fact-bearing.\n\n"
         f"Candidate sentences:\n{body}\n\n"
         "Return only a JSON object listing the numbers of the fact-bearing sentences: "
         "{\"fact_bearing\": [1, 3]}"
@@ -900,6 +1058,9 @@ def prompt_generate(doc: dict, c: dict) -> str:
     lang = c["origin"]
     win, k = fmt_window(doc, c["sent_idx"], lang)
     anchor = doc[lang][c["sent_idx"]]
+    script_rule = ("- Write only in Arabic script: no Latin letters, except standalone uppercase acronyms of "
+                   "2-8 letters such as UN, UNHCR or OHCHR; no other script.\n" if lang == "ar" else
+                   "- Write only in English (Latin script); no Arabic or other scripts.\n")
     return (
         f"Below is an excerpt from a United Nations document in {LANG_EN[lang]}. Each sentence is numbered. "
         f"The anchor sentence is [{k}].\n\n"
@@ -909,8 +1070,12 @@ def prompt_generate(doc: dict, c: dict) -> str:
         "Rules:\n"
         "- The query must be answerable from the anchor sentence alone.\n"
         "- Do not copy more than 3 consecutive words from the anchor sentence.\n"
-        "- Make the query self-contained and specific: name the subject (organisation, topic, country, year) "
-        "so that it is not generic.\n"
+        "- The question must not assume any fact that is not stated in the evidence sentence.\n"
+        "- Never refer to 'this', 'that', 'the document', 'the report', or 'the study'.\n"
+        "- Name the specific subject (organisation, topic, year) so the passage can be identified among "
+        "thousands of UN documents.\n"
+        "- Use only the requested language and script.\n"
+        + script_rule +
         "- Do not mention document symbols (such as A/RES/... or S/...).\n"
         f"- Write the query in {LANG_EN[lang]}.\n"
         f"- Style: {_style_phrase(c['style'])}.\n\n"
@@ -924,6 +1089,11 @@ def prompt_adapt(doc: dict, c: dict, origin_query: str, answer: str) -> str:
     win, k = fmt_window(doc, c["sent_idx"], tlang)
     anchor = doc[tlang][c["sent_idx"]]
     ans_line = f"Answer to the original query: {answer}\n" if answer.strip() else ""
+    script_rule = ("- Write only in Arabic script: no Latin letters, except standalone uppercase acronyms of "
+                   "2-8 letters such as UN, UNHCR or OHCHR; no other script (never هذا/هذه/ذلك/تلك/الوثيقة/التقرير).\n"
+                   if tlang == "ar" else
+                   "- Write only in English (Latin script); no Arabic or other scripts; never 'this'/'that'/"
+                   "'the document'/'the report'/'the study'.\n")
     return (
         f"Original query ({LANG_EN[c['origin']]}): {origin_query}\n"
         f"{ans_line}\n"
@@ -935,6 +1105,11 @@ def prompt_adapt(doc: dict, c: dict, origin_query: str, answer: str) -> str:
         "This must not be a literal word-for-word translation.\n"
         "Rules:\n"
         "- Keep named entities (names, numbers, dates) accurate.\n"
+        "- The question must not assume any fact that is not stated in the anchor sentence.\n"
+        "- Name the specific subject (organisation, topic, year) so the passage can be identified among "
+        "thousands of UN documents.\n"
+        "- Use only the requested language and script.\n"
+        + script_rule +
         f"- The query must be answerable from the provided {LANG_SHORT[tlang]} anchor sentence [{k}].\n"
         "- Do not copy more than 3 consecutive words from it.\n"
         "- Do not mention document symbols (such as A/RES/... or S/...).\n"
@@ -943,15 +1118,85 @@ def prompt_adapt(doc: dict, c: dict, origin_query: str, answer: str) -> str:
     )
 
 
-def prompt_verify(doc: dict, c: dict, lang: str, query: str) -> str:
+def prompt_verify_answer(doc: dict, c: dict, lang: str, query: str) -> str:
     win, _ = fmt_window(doc, c["sent_idx"], lang)
     return (
         f"Excerpt from a United Nations document in {LANG_EN[lang]} (each sentence is numbered):\n{win}\n\n"
         f"Query: {query}\n\n"
-        "Decide whether the query can be answered from the excerpt, and identify the single sentence that "
-        "answers it.\n"
-        "Return only a JSON object: {\"answerable\": true or false, \"evidence_sentence_index\": "
-        "<number of the answering sentence, or null>}"
+        "Answer the query using ONLY the excerpt. Find the single sentence that contains the answer and give "
+        "its number from the excerpt above. If the excerpt does not contain the answer, set "
+        "evidence_sentence_index to null and answer to an empty string.\n"
+        "Return only a JSON object with the short answer and the sentence number: "
+        "{\"answer\": \"<short answer>\", \"evidence_sentence_index\": <number or null>}"
+    )
+
+
+def prompt_same_answer(question: str, ref_answer: str, cand_answer: str, ref_lang: str, cand_lang: str) -> str:
+    return (
+        f"Question: {question}\n"
+        f"Reference answer ({LANG_EN[ref_lang]}): {ref_answer}\n"
+        f"Candidate answer ({LANG_EN[cand_lang]}): {cand_answer}\n\n"
+        "Do the two answers give the same answer to the question (same fact, entity, number or date; an "
+        "Arabic-English translation of the same answer counts as the same)? Answer \"yes\" or \"no\".\n"
+        "Return only a JSON object: {\"answer\": \"yes\" or \"no\"}"
+    )
+
+
+def prompt_presupposition(doc: dict, c: dict, lang: str, query: str) -> str:
+    win, _ = fmt_window(doc, c["sent_idx"], lang)
+    return (
+        f"Passage from a United Nations document in {LANG_EN[lang]} (each sentence is numbered):\n{win}\n\n"
+        f"Question: {query}\n\n"
+        "Does the question assume facts that are not stated in the passage? Answer \"yes\" if the question "
+        "takes for granted any fact (a name, number, date, event, law, decision or action) that is not stated "
+        "in the passage; answer \"no\" if everything the question presumes is stated in the passage.\n"
+        "Return only a JSON object: {\"answer\": \"yes\" or \"no\"}"
+    )
+
+
+def prompt_specificity(doc: dict, c: dict, lang: str, query: str) -> str:
+    win, _ = fmt_window(doc, c["sent_idx"], lang)
+    return (
+        f"Passage from a United Nations document in {LANG_EN[lang]} (each sentence is numbered):\n{win}\n\n"
+        f"Question: {query}\n\n"
+        "Would this question identify this passage among thousands of different UN documents? Answer \"no\" if "
+        "the question is generic or refers to 'the document', 'the report' or 'the meeting' without naming the "
+        "specific organisation, country, topic or year, or if it could match many different documents; answer "
+        "\"yes\" if its named subject is specific enough to pick out this passage.\n"
+        "Return only a JSON object: {\"answer\": \"yes\" or \"no\"}"
+    )
+
+
+def prompt_arabic_fluency(query: str) -> str:
+    return (
+        "Is this a fluent, grammatical Modern Standard Arabic search query? Answer \"yes\" if it is fluent, "
+        "grammatical, meaningful Modern Standard Arabic with no garbled or mistranslated words; answer \"no\" "
+        "otherwise.\n"
+        f"Query: {query}\n\n"
+        "Return only a JSON object: {\"answer\": \"yes\" or \"no\"}"
+    )
+
+
+def prompt_backtranslate(query: str, src_lang: str, tgt_lang: str) -> str:
+    return (
+        f"Translate the following search query from {LANG_EN[src_lang]} into {LANG_EN[tgt_lang]} faithfully, "
+        "keeping names, numbers and dates accurate.\n"
+        f"Query: {query}\n\n"
+        "Return only a JSON object: {\"translation\": \"...\"}"
+    )
+
+
+def prompt_faithful(origin_lang: str, adapted_lang: str, origin_query: str, adapted_query: str,
+                    backtranslation: str) -> str:
+    return (
+        "Compare the original query and the adapted query below.\n"
+        f"Original query ({LANG_EN[origin_lang]}): {origin_query}\n"
+        f"Adapted query ({LANG_EN[adapted_lang]}): {adapted_query}\n"
+        f"Back-translation of the adapted query into {LANG_EN[origin_lang]}: {backtranslation}\n\n"
+        "Does the adapted query express the same information need as the original query? Ignore differences in "
+        "wording and style; answer \"no\" if it changes the meaning, drops a key entity, or asks for different "
+        "information. Answer \"yes\" or \"no\".\n"
+        "Return only a JSON object: {\"answer\": \"yes\" or \"no\"}"
     )
 
 
@@ -1020,7 +1265,7 @@ def valid_gen(obj):
     if not isinstance(obj, dict):
         return None
     q, a = obj.get("query"), obj.get("answer")
-    if not _nonempty(q) or not isinstance(a, str):
+    if not _nonempty(q) or not _nonempty(a):
         return None
     return {"query": q.strip(), "answer": a.strip()}
 
@@ -1034,26 +1279,52 @@ def valid_adapt(obj):
     return {"query": q.strip()}
 
 
-def valid_verify(obj):
+def _parse_index(idx):
+    if isinstance(idx, bool):
+        return None
+    if isinstance(idx, int):
+        return idx
+    if isinstance(idx, float) and idx.is_integer():
+        return int(idx)
+    if isinstance(idx, str) and idx.strip().lstrip("-").isdigit():
+        return int(idx.strip())
+    return None
+
+
+def valid_verify_answer(obj):
     if not isinstance(obj, dict):
         return None
-    ans = obj.get("answerable")
-    if isinstance(ans, str):
-        ans = {"true": True, "false": False}.get(ans.strip().lower())
-    if not isinstance(ans, bool):
+    ans = obj.get("answer")
+    if not isinstance(ans, str):
         return None
-    idx = obj.get("evidence_sentence_index")
-    if isinstance(idx, bool):
-        idx = None
-    elif isinstance(idx, int):
-        pass
-    elif isinstance(idx, float) and idx.is_integer():
-        idx = int(idx)
-    elif isinstance(idx, str):
-        idx = int(idx) if idx.strip().lstrip("-").isdigit() else None
-    else:
-        idx = None
-    return {"answerable": ans, "index": idx}
+    idx = _parse_index(obj.get("evidence_sentence_index"))
+    if idx is not None and not ans.strip():
+        return None
+    return {"answer": ans.strip(), "index": idx}
+
+
+def valid_yes_no(obj):
+    if not isinstance(obj, dict):
+        return None
+    v = obj.get("answer")
+    if isinstance(v, bool):
+        return {"yes": v}
+    if isinstance(v, str):
+        s = v.strip().strip(".").strip('"').strip("'").lower()
+        if s in ("yes", "true", "y"):
+            return {"yes": True}
+        if s in ("no", "false", "n"):
+            return {"yes": False}
+    return None
+
+
+def valid_translation(obj):
+    if not isinstance(obj, dict):
+        return None
+    t = obj.get("translation")
+    if not _nonempty(t):
+        return None
+    return {"translation": t.strip()}
 
 
 def _nonempty(x) -> bool:
@@ -1237,24 +1508,41 @@ class HFBackend(LLMBackend):
 
     Weights are loaded lazily on first use and only one model stays on the GPU: loading a model
     unloads every other live HFBackend (generator + verifier in bf16 exceed a 47GB MIG slice).
-    load_in_4bit=True quantises linear layers with bitsandbytes NF4 so 7B-class models need ~5-7 GB,
-    for pods whose MIG slice is shared and has too little free memory for the 14B/12B bf16 pair.
+    load_in_4bit=True quantises linear layers with bitsandbytes NF4 (14B-class needs ~9-12 GB).
+    If the shared MIG slice is busy, load() waits for the configured free-memory threshold and
+    retries instead of failing or falling back to smaller models.
     """
     kind = "hf"
     _live: dict = {}
 
     def __init__(self, model_id: str, dtype: str = "bfloat16", batch_size: int = 8,
-                 load_in_4bit: bool = False):
+                 load_in_4bit: bool = False, min_free_gb: float = 0.0):
         super().__init__(model_id)
         self.dtype_name = dtype
         self.load_in_4bit = bool(load_in_4bit)
         self.batch_size = max(1, int(batch_size))
         self.batch_size_changes: list = []
+        self.min_free_gb = float(min_free_gb or 0.0)
         self._model = None
         self._tok = None
         self._device = None
         self.torch_mod = None
         self.use_chat = False
+
+    def _wait_for_free_gpu(self, torch, need_gb: float):
+        if need_gb <= 0:
+            return torch.cuda.mem_get_info()
+        announced = False
+        while True:
+            free_b, total_b = torch.cuda.mem_get_info()
+            if free_b >= need_gb * 1024 ** 3:
+                if announced:
+                    print(f"[hf] {free_b / 1024 ** 3:.1f} GB free now; loading {self.model_id}", flush=True)
+                return free_b, total_b
+            print(f"[hf] waiting for GPU memory for {self.model_id}: {free_b / 1024 ** 3:.1f} GB free, "
+                  f"need {need_gb:.1f} GB (retry in 60 s)", flush=True)
+            announced = True
+            time.sleep(60)
 
     def load(self):
         if self._model is not None:
@@ -1272,14 +1560,15 @@ class HFBackend(LLMBackend):
         gc.collect()
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
-        free_b, total_b = torch.cuda.mem_get_info()
+        need_gb = self.min_free_gb
+        free_b, total_b = self._wait_for_free_gpu(torch, need_gb)
         mode = f"{self.dtype_name}, 4bit-nf4" if self.load_in_4bit else self.dtype_name
         print(f"[hf] loading {self.model_id} ({mode}, batch_size={self.batch_size}) on "
               f"{torch.cuda.get_device_name(0)}: {total_b / 1024 ** 3:.1f} GB total, "
               f"{free_b / 1024 ** 3:.1f} GB free", flush=True)
-        if self.load_in_4bit and free_b < 6 * 1024 ** 3:
-            print(f"WARNING: only {free_b / 1024 ** 3:.1f} GB GPU memory free; a 4-bit 7B model needs "
-                  f"~5-7 GB and may still OOM if another tenant shares the slice", flush=True)
+        if self.load_in_4bit and free_b < 10 * 1024 ** 3:
+            print(f"WARNING: only {free_b / 1024 ** 3:.1f} GB GPU memory free; a 4-bit 14B/12B model needs "
+                  f"~9-12 GB and may OOM if another tenant shares the slice", flush=True)
         from transformers import AutoModelForCausalLM, AutoTokenizer
         t0 = time.time()
         tok = AutoTokenizer.from_pretrained(self.model_id)
@@ -1293,22 +1582,39 @@ class HFBackend(LLMBackend):
             if importlib.util.find_spec("accelerate") is None:
                 raise SystemExit("--load-in-4bit needs accelerate (for device_map): pip install --user accelerate==1.10.1")
             from transformers import BitsAndBytesConfig
-            bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                                     bnb_4bit_compute_dtype=getattr(torch, self.dtype_name),
-                                     bnb_4bit_use_double_quant=True)
+        attempts = 0
+        while True:
             try:
-                model = AutoModelForCausalLM.from_pretrained(self.model_id, quantization_config=bnb,
-                                                             device_map={"": 0})
+                if self.load_in_4bit:
+                    bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                             bnb_4bit_compute_dtype=getattr(torch, self.dtype_name),
+                                             bnb_4bit_use_double_quant=True)
+                    model = AutoModelForCausalLM.from_pretrained(self.model_id, quantization_config=bnb,
+                                                                 device_map={"": 0})
+                else:
+                    model = AutoModelForCausalLM.from_pretrained(self.model_id,
+                                                                 torch_dtype=getattr(torch, self.dtype_name))
+                    model.to("cuda")
+                break
             except RuntimeError as e:
                 msg = str(e).lower()
-                if "out of memory" in msg or "nvml_success" in msg:
-                    raise SystemExit(f"ERROR: not enough free GPU memory to load {self.model_id} in 4-bit "
-                                     f"(had {free_b / 1024 ** 3:.1f} GB free; need ~6-8 GB). Free the MIG "
-                                     f"slice or use smaller models, then rerun (cached calls are kept).") from None
-                raise
-        else:
-            model = AutoModelForCausalLM.from_pretrained(self.model_id, torch_dtype=getattr(torch, self.dtype_name))
-            model.to("cuda")
+                if "out of memory" not in msg and "nvml_success" not in msg:
+                    raise
+                del e
+                gc.collect()
+                torch.cuda.empty_cache()
+                if self.min_free_gb <= 0 or attempts >= 6:
+                    raise SystemExit(
+                        f"ERROR: not enough free GPU memory to load {self.model_id} "
+                        f"({'4-bit' if self.load_in_4bit else self.dtype_name}; had "
+                        f"{free_b / 1024 ** 3:.1f} GB free). Free the MIG slice or wait until it is idle, "
+                        f"then rerun (cached calls are kept).") from None
+                attempts += 1
+                need_gb += 2.0
+                print(f"[hf] load OOM for {self.model_id}; raising the free-memory threshold to "
+                      f"{need_gb:.1f} GB and retrying", flush=True)
+                free_b, total_b = self._wait_for_free_gpu(torch, need_gb)
+                time.sleep(10)
         model.eval()
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
@@ -1413,17 +1719,31 @@ def _stub_answer(p: str) -> str:
     if p.startswith("You are screening"):
         nums = [int(n) for n in re.findall(r"^(\d+)\. \[", p, flags=re.M)]
         return json.dumps({"fact_bearing": nums})
+    if "Does the question assume facts that are not stated in the passage?" in p:
+        return json.dumps({"answer": "no"})
+    if "Would this question identify this passage among thousands" in p:
+        return json.dumps({"answer": "yes"})
+    if p.startswith("Is this a fluent, grammatical Modern Standard Arabic search query?"):
+        return json.dumps({"answer": "yes"})
+    if p.startswith("Translate the following search query"):
+        qm = re.search(r"\nQuery: (.*)\n", p)
+        return json.dumps({"translation": (qm.group(1) if qm else "query")}, ensure_ascii=False)
+    if p.startswith("Compare the original query and the adapted query"):
+        return json.dumps({"answer": "yes"})
+    if p.lstrip().startswith("Question:"):
+        return json.dumps({"answer": "yes"})
     if p.startswith("Excerpt from a United Nations document"):
         qm = re.search(r"\nQuery: (.*)\n", p)
         qt = set(norm_tokens(qm.group(1) if qm else "", "en")) | set(norm_tokens(qm.group(1) if qm else "", "ar"))
-        best, bi = 0, None
+        best, bi, best_line = 0, None, ""
         for m in re.finditer(r"^\[(\d+)\] (.*)$", p, flags=re.M):
             st = set(norm_tokens(m.group(2), "en")) | set(norm_tokens(m.group(2), "ar"))
             sc = len(qt & st)
             if sc > best:
-                best, bi = sc, int(m.group(1))
-        return json.dumps({"answerable": bi is not None, "evidence_sentence_index": bi})
-    m = re.search(r"^(?:Anchor sentence \[\d+\]|Anchor sentence \[\d+\]): (.*)$", p, flags=re.M)
+                best, bi, best_line = sc, int(m.group(1)), m.group(2)
+        ans = " ".join(re.findall(r"[^\W\d_]+", best_line)[:3]) if best_line else ""
+        return json.dumps({"answer": ans, "evidence_sentence_index": bi}, ensure_ascii=False)
+    m = re.search(r"^Anchor sentence \[\d+\]: (.*)$", p, flags=re.M)
     anchor = m.group(1) if m else ""
     is_ar = ("Write the query in Arabic" in p) or ("Express the same information need in Arabic" in p)
     words = [w for w in re.findall(r"[^\W\d_]{3,}", anchor)]
@@ -1462,6 +1782,13 @@ class StubBackend(LLMBackend):
         return outs
 
 
+def gpu_min_free_gb(args) -> float:
+    v = getattr(args, "gpu_min_free_gb", None)
+    if v is not None:
+        return max(0.0, float(v))
+    return 12.0 if getattr(args, "load_in_4bit", False) else 34.0
+
+
 def make_backend(args):
     if args.backend == "stub":
         print("WARNING: stub backend — outputs are NOT real LLM generations; use only for plumbing tests")
@@ -1470,7 +1797,8 @@ def make_backend(args):
         base = args.api_base or os.environ.get("UNPC_API_BASE", "https://api.openai.com/v1")
         return ApiBackend(args.gen_model, base, args.api_key_env, workers=args.workers)
     return HFBackend(args.gen_model, dtype=args.dtype, batch_size=args.batch_size,
-                     load_in_4bit=bool(getattr(args, "load_in_4bit", False)))
+                     load_in_4bit=bool(getattr(args, "load_in_4bit", False)),
+                     min_free_gb=gpu_min_free_gb(args))
 
 
 def run_structured(backend: LLMBackend, prompts: list[str], validator, temperature: float,
@@ -1517,72 +1845,101 @@ def estimate_llm(args):
     print(f"round 0: anchors drawn {n_ok + len(rej)} over {n_docs} docs; local-pass {n_ok}; "
           f"local-rejections {dict(rej_reasons)}; docs with >=1 eligible anchor: {docs_with_ok}")
 
-    # proxy prompt token counts for round 0 (using the e5 tokenizer as a rough proxy)
-    gen_prompts = [prompt_generate(docs[c["doc_id"]], c) for c in ok]
+    # proxy prompt token counts for round 0 (e5 tokenizer as a rough proxy)
     fact_batches = defaultdict(list)
     for c in ok:
         fact_batches[c["doc_id"]].append(c)
     fact_prompts = [prompt_fact([(c["origin"], docs[c["doc_id"]][c["origin"]][c["sent_idx"]])
                                  for c in cs]) for cs in fact_batches.values()]
+    gen_prompts = [prompt_generate(docs[c["doc_id"]], c) for c in ok]
     adapt_prompts = [prompt_adapt(docs[c["doc_id"]], c, "PLACEHOLDER QUERY TEXT " * 8, "PLACEHOLDER") for c in ok]
-    verify_prompts = [prompt_verify(docs[c["doc_id"]], c, lang, "PLACEHOLDER QUERY TEXT " * 6)
+    qph = "PLACEHOLDER QUERY TEXT " * 6
+    verify_prompts = [prompt_verify_answer(docs[c["doc_id"]], c, lang, qph)
                       for c in ok for lang in ("ar", "en")]
-    all_prompts = fact_prompts + gen_prompts + adapt_prompts + verify_prompts
+    same_prompts = [prompt_same_answer(qph, "PLACEHOLDER ANSWER", "CANDIDATE ANSWER", "ar", lang)
+                    for c in ok for lang in ("ar", "en")]
+    presupp_prompts = [prompt_presupposition(docs[c["doc_id"]], c, lang, qph)
+                       for c in ok for lang in ("ar", "en")]
+    specific_prompts = [prompt_specificity(docs[c["doc_id"]], c, lang, qph)
+                        for c in ok for lang in ("ar", "en")]
+    fluency_prompts = [prompt_arabic_fluency(qph) for c in ok]
+    backtrans_prompts = [prompt_backtranslate(qph, "ar", "en") for c in ok]
+    faithful_prompts = [prompt_faithful("ar", "en", qph, qph, "PLACEHOLDER BACK-TRANSLATION " * 4) for c in ok]
+    stage_prompts = dict(fact=fact_prompts, generate=gen_prompts, adapt=adapt_prompts, verify=verify_prompts,
+                         same_answer=same_prompts, presupp=presupp_prompts, specific=specific_prompts,
+                         fluency=fluency_prompts, backtrans=backtrans_prompts, faithful=faithful_prompts)
+    all_prompts = [p for lst in stage_prompts.values() for p in lst]
     ptok = count_tokens_texts(all_prompts)
     i0 = 0
-    def sl(n):
-        nonlocal i0
-        v = ptok[i0:i0 + n]; i0 += n; return v
-    t_fact = sum(sl(len(fact_prompts)))
-    t_gen = sum(sl(len(gen_prompts)))
-    out_fact = len(fact_prompts) * EST_OUT_TOKENS["fact"]
-    out_gen = n_ok * EST_OUT_TOKENS["gen"]
-    t_adapt = sum(sl(len(adapt_prompts)))
-    out_adapt = n_ok * EST_OUT_TOKENS["adapt"]
-    t_ver = sum(sl(len(verify_prompts)))
-    out_ver = 2 * n_ok * EST_OUT_TOKENS["verify"]
-    inp = t_fact + t_gen + t_adapt + t_ver
-    out = out_fact + out_gen + out_adapt + out_ver
-    calls = len(fact_prompts) + n_ok * (1 + 1 + 2)
+    stage_in, stage_out, stage_calls = {}, {}, {}
+    for name, lst in stage_prompts.items():
+        stage_in[name] = sum(ptok[i0:i0 + len(lst)])
+        i0 += len(lst)
+        stage_out[name] = len(lst) * EST_OUT_TOKENS[name]
+        stage_calls[name] = len(lst)
+    calls = sum(stage_calls.values())
+    inp = sum(stage_in.values())
+    out = sum(stage_out.values())
     hours = inp / EST_SPEED_PREFILL_TOK_S / 3600 + out / EST_SPEED_OUT_TOK_S / 3600
+    per_cand_calls = 13  # generate 1 + adapt 1 + verify 2 + same_answer 2 + presupp 2 + specific 2 + fluency 1 + backtrans 1 + faithful 1
+    per_cand_in = (inp - stage_in["fact"]) / max(1, n_ok)
+    per_cand_out = (out - stage_out["fact"]) / max(1, n_ok)
+    n_cand_r0 = max(1, int(round(n_ok * EST_FACT_BEARING_SHARE)))
+    cal_s = EST_V1_MEASURED["seconds_per_call"]
+    sc = {}
+    for name, kr in (("keep_rate_25pct", 0.25), ("keep_rate_35pct", 0.35), ("keep_rate_45pct", 0.45)):
+        kept_r0 = n_cand_r0 * kr
+        rounds = (1 if kept_r0 >= TARGET_QUESTIONS else
+                  min(ANCHOR_ROUNDS, 1 + math.ceil((TARGET_QUESTIONS - kept_r0) / max(kept_r0, 1e-9))))
+        cand_total = n_cand_r0 * rounds
+        calls_total = len(fact_prompts) * rounds + cand_total * per_cand_calls
+        in_tot = n_cand_r0 * per_cand_in * rounds + stage_in["fact"] * rounds
+        out_tot = n_cand_r0 * per_cand_out * rounds + stage_out["fact"] * rounds
+        h_assumed = in_tot / EST_SPEED_PREFILL_TOK_S / 3600 + out_tot / EST_SPEED_OUT_TOK_S / 3600
+        sc[name] = dict(assumed_keep_rate=kr, est_generated_candidates_round0=n_cand_r0,
+                        expected_kept=min(TARGET_QUESTIONS, int(round(cand_total * kr))),
+                        expected_kept_before_target_cap=int(round(cand_total * kr)),
+                        rounds_needed_capped_at_max=rounds,
+                        total_calls_upper_bound=int(calls_total),
+                        input_tokens=int(in_tot), output_tokens=int(out_tot),
+                        gpu_hours_at_assumed_rates=round(h_assumed, 2),
+                        wall_hours_at_v1_per_call=round(calls_total * cal_s / 3600, 1),
+                        wall_hours_at_1_5x_v1_per_call=round(calls_total * cal_s * 1.5 / 3600, 1),
+                        wall_hours_at_2x_v1_per_call=round(calls_total * cal_s * 2.0 / 3600, 1))
     est = dict(
+        prompt_version=PROMPT_VERSION,
         round0=dict(docs=n_docs, anchors=n_ok + len(rej), local_pass=n_ok, local_rejections=dict(rej_reasons),
-                    docs_with_candidates=docs_with_ok, prompt_tokens_proxy=dict(fact=t_fact, gen=t_gen,
-                    adapt=t_adapt, verify=t_ver), output_tokens_est=dict(fact=out_fact, gen=out_gen,
-                    adapt=out_adapt, verify=out_ver)),
-        round0_calls=dict(fact=len(fact_prompts), generate=n_ok, adapt=n_ok, verify=2 * n_ok, total=calls),
+                    docs_with_candidates=docs_with_ok, generated_candidates_est=n_cand_r0,
+                    prompt_tokens_proxy={k: stage_in[k] for k in ("fact", "generate", "adapt", "verify")},
+                    prompt_tokens_proxy_all=stage_in, output_tokens_est=stage_out, calls_by_stage=stage_calls,
+                    note="round-0 upper bound: every candidate reaches every verification stage "
+                         "(real calls are lower because rejected candidates stop early); no fact-bearing "
+                         "failures assumed in call counts"),
+        round0_calls=dict(stage_calls, total=calls),
         round0_tokens=dict(input=inp, output=out, total=inp + out),
         round0_gpu_hours_at_assumed_rates=round(hours, 2),
         assumptions=dict(prefill_tok_s=EST_SPEED_PREFILL_TOK_S, decode_tok_s=EST_SPEED_OUT_TOK_S,
-                         out_tokens_per_call=EST_OUT_TOKENS,
-                         note="prompt tokens are an e5-tokenizer proxy; the LLM tokenizer differs by roughly ±25%"),
+                         out_tokens_per_call=EST_OUT_TOKENS, fact_bearing_share=EST_FACT_BEARING_SHARE,
+                         per_candidate_calls_upper_bound=per_cand_calls,
+                         v1_measured_throughput=EST_V1_MEASURED,
+                         note="prompt tokens are an e5-tokenizer proxy; the LLM tokenizer differs by roughly "
+                              "±25%. The calibrated wall-time columns multiply the estimated call count by the "
+                              "v1 measured seconds/call (7B pair, 4-bit NF4, batch 4) and by 1.5x / 2x for the "
+                              "slower 14B/Nemo 4-bit pair; run the 5-doc smoke test for a measured projection."),
+        scenarios_to_reach_target=sc, target_questions=TARGET_QUESTIONS, max_rounds=ANCHOR_ROUNDS,
+        min_docs_with_questions=MIN_DOCS_WITH_QUESTIONS, config=config_dict(),
     )
-    # scenarios: per-candidate cost in round 0; later rounds need a fresh fact-bearing call (1 per doc)
-    per_cand = dict(calls=4, in_tokens=(t_gen + t_adapt + t_ver) / max(1, n_ok),
-                    out_tokens=(out_gen + out_adapt + out_ver) / max(1, n_ok))
-    sc = {}
-    for name, keep_rate in (("pessimistic_40pct", 0.40), ("base_55pct", 0.55), ("optimistic_70pct", 0.70)):
-        need_kept = TARGET_QUESTIONS
-        expected_kept_r0 = n_ok * keep_rate
-        extra_kept = max(0, need_kept - expected_kept_r0)
-        extra_cands = extra_kept / keep_rate
-        extra_rounds = math.ceil(extra_cands / max(1, n_ok)) if extra_cands > 0 else 0
-        tot_calls = calls + extra_cands * per_cand["calls"] + extra_rounds * n_docs
-        tot_in = inp + extra_cands * per_cand["in_tokens"] + extra_rounds * (t_fact / max(1, len(fact_prompts)) * n_docs)
-        tot_out = out + extra_cands * per_cand["out_tokens"] + extra_rounds * (out_fact / max(1, len(fact_prompts)) * n_docs)
-        h = tot_in / EST_SPEED_PREFILL_TOK_S / 3600 + tot_out / EST_SPEED_OUT_TOK_S / 3600
-        sc[name] = dict(assumed_keep_rate=keep_rate, expected_kept_round0=int(expected_kept_r0),
-                        extra_rounds_needed=extra_rounds, total_calls=int(tot_calls),
-                        input_tokens=int(tot_in), output_tokens=int(tot_out),
-                        gpu_hours_assumed=round(h, 2))
-    est["scenarios_to_reach_target"] = sc
-    est["config"] = config_dict()
-    (UNPC / "estimate.json").write_text(json.dumps(est, indent=2), encoding="utf-8")
-    print("\n=== LLM estimate (round 0 = 8 anchors/doc, no fact-bearing failures assumed in call count) ===")
-    print(f"calls: fact {len(fact_prompts)} + generate {n_ok} + adapt {n_ok} + verify {2 * n_ok} = {calls}")
+    (UNPC / "estimate.json").write_text(json.dumps(est, indent=2, ensure_ascii=False), encoding="utf-8")
+    print("\n=== LLM estimate (v2; first round, upper-bound call counts) ===")
+    print(f"anchors local-pass {n_ok}; local rejections {dict(rej_reasons)}")
+    print("round-0 calls by stage: " + ", ".join(f"{k} {v}" for k, v in stage_calls.items()) + f" = {calls}")
     print(f"tokens (proxy): input {inp:,} | output {out:,} | total {inp + out:,}")
-    print(f"GPU hours at assumed {EST_SPEED_OUT_TOK_S:.0f} dec tok/s, {EST_SPEED_PREFILL_TOK_S:.0f} prefill tok/s: {hours:.2f} h")
-    print("\nscenarios to reach", TARGET_QUESTIONS, "kept questions:")
+    print(f"GPU hours at assumed {EST_SPEED_OUT_TOK_S:.0f} dec tok/s, "
+          f"{EST_SPEED_PREFILL_TOK_S:.0f} prefill tok/s: {hours:.2f} h")
+    print(f"\ncalibration: v1 measured {EST_V1_MEASURED['calls']} calls in {EST_V1_MEASURED['seconds']} s = "
+          f"{cal_s:.2f} s/call (7B pair, 4-bit NF4, batch 4); 14B/Nemo NF4 expected 1.5-2x slower per call")
+    print(f"\nscenarios to reach {TARGET_QUESTIONS} kept questions over >= {MIN_DOCS_WITH_QUESTIONS} docs "
+          f"(max {ANCHOR_ROUNDS} rounds; calls are an upper bound):")
     print(pd.DataFrame(sc).T.to_string())
     print("\nwrote", UNPC / "estimate.json")
     print("WAITING for user OK before any LLM calls (stage 'questions').")
@@ -1718,14 +2075,31 @@ def pre_skip(c: dict, accepted: list, doc_kept: Counter, args, target: int) -> s
     return "not_kept_target_reached"
 
 
+STAGE_TAGS = ("fact", "generate", "adapt", "verify", "same_answer", "presupp", "specific",
+              "fluency", "backtrans", "faithful")
+PARSE_STATS_KEYS = ("fact", "generate", "adapt", "verify_ar", "verify_en", "same_answer_ar", "same_answer_en",
+                    "presupp_ar", "presupp_en", "specific_ar", "specific_en", "fluency", "backtrans", "faithful")
+
+
 def _stage_snapshot() -> dict:
-    return {tag: dict(model=st["model"], calls=st["calls"], prompt_tokens=st["prompt_tokens"],
-                      completion_tokens=st["completion_tokens"], seconds=round(st["seconds"], 2),
-                      seconds_per_call=round(st["seconds"] / st["calls"], 3) if st["calls"] else None,
-                      calls_per_s=round(st["calls"] / st["seconds"], 3) if st["seconds"] > 0 else None,
-                      output_tok_per_s=round(st["completion_tokens"] / st["seconds"], 1) if st["seconds"] > 0 else None,
-                      prompt_tok_per_s=round(st["prompt_tokens"] / st["seconds"], 1) if st["seconds"] > 0 else None)
-            for tag, st in STAGE_STATS.items()}
+    out = {}
+    for tag in STAGE_TAGS:
+        st = STAGE_STATS.get(tag) or dict(model=None, calls=0, prompt_tokens=0, completion_tokens=0, seconds=0.0)
+        out[tag] = dict(model=st["model"], calls=st["calls"], prompt_tokens=st["prompt_tokens"],
+                        completion_tokens=st["completion_tokens"], seconds=round(st["seconds"], 2),
+                        seconds_per_call=round(st["seconds"] / st["calls"], 3) if st["calls"] else None,
+                        calls_per_s=round(st["calls"] / st["seconds"], 3) if st["seconds"] > 0 else None,
+                        output_tok_per_s=round(st["completion_tokens"] / st["seconds"], 1) if st["seconds"] > 0 else None,
+                        prompt_tok_per_s=round(st["prompt_tokens"] / st["seconds"], 1) if st["seconds"] > 0 else None)
+    for tag, st in STAGE_STATS.items():
+        if tag not in out:
+            out[tag] = dict(model=st["model"], calls=st["calls"], prompt_tokens=st["prompt_tokens"],
+                            completion_tokens=st["completion_tokens"], seconds=round(st["seconds"], 2),
+                            seconds_per_call=round(st["seconds"] / st["calls"], 3) if st["calls"] else None,
+                            calls_per_s=round(st["calls"] / st["seconds"], 3) if st["seconds"] > 0 else None,
+                            output_tok_per_s=round(st["completion_tokens"] / st["seconds"], 1) if st["seconds"] > 0 else None,
+                            prompt_tok_per_s=round(st["prompt_tokens"] / st["seconds"], 1) if st["seconds"] > 0 else None)
+    return out
 
 
 def build_smoke_summary(args, out_dir: Path, t_start: float, rounds_run: int, n_kept: int,
@@ -1738,25 +2112,32 @@ def build_smoke_summary(args, out_dir: Path, t_start: float, rounds_run: int, n_
     ver_model = args.verify_model or args.gen_model
     load_sum = sum(LOAD_STATS.get(m, 0.0) for m in ({gen_model, ver_model}))
     proj = None
-    if est and all(t in stats for t in ("fact", "generate", "adapt", "verify")) and keep_rate is not None:
+    measured_tags = [t for t in STAGE_TAGS if stats.get(t, {}).get("seconds_per_call")]
+    if est and measured_tags and keep_rate is not None:
         ec = est["round0_calls"]
-        per_call = {t: stats[t]["seconds_per_call"] for t in ("fact", "generate", "adapt", "verify")}
-        r0 = {t: ec[t] * per_call[t] for t in per_call}
+        per_call = {t: stats[t]["seconds_per_call"] for t in measured_tags}
+        r0 = {t: ec.get(t, 0) * per_call[t] for t in measured_tags}
         r0_total = sum(r0.values())
-        n_ok_est = est["round0"]["local_pass"]
+        n_cand_est = int(est["round0"].get("generated_candidates_est") or est["round0"]["local_pass"])
         target = args.target
+        max_rounds = int(args.max_rounds)
         total_round0 = r0_total + load_sum
         scen = {}
-        for name, kr in (("measured_keep_rate", keep_rate), ("keep_rate_40pct", 0.40),
-                         ("keep_rate_55pct", 0.55), ("keep_rate_70pct", 0.70)):
-            exp_kept = kr * n_ok_est
+        for name, kr in (("measured_keep_rate", keep_rate), ("keep_rate_25pct", 0.25),
+                         ("keep_rate_35pct", 0.35), ("keep_rate_45pct", 0.45)):
+            exp_kept = kr * n_cand_est
             extra = 0 if exp_kept >= target else math.ceil((target - exp_kept) / max(exp_kept, 1e-9))
+            rounds_used = min(1 + int(extra), max_rounds)
             scen[name] = dict(assumed_keep_rate=round(kr, 4), expected_kept_round0=int(round(exp_kept)),
-                              extra_rounds_needed=int(extra),
-                              projected_total_hours=round(total_round0 * (1 + extra) / 3600, 2))
+                              extra_rounds_needed=int(extra), rounds_used_capped=rounds_used,
+                              expected_kept_capped=int(round(exp_kept * rounds_used)),
+                              projected_total_hours=round(total_round0 * rounds_used / 3600, 2))
         proj = dict(
-            basis="measured seconds/call x round-0 call counts in estimate.json; each extra round assumed to cost the same as round 0 (incl. model loads)",
+            basis="measured seconds/call per stage x round-0 call counts in estimate.json (upper bound: every "
+                  "candidate reaches every stage); each extra round assumed to cost the same as round 0 "
+                  "(incl. model loads); rounds capped at --max-rounds",
             est_round0_calls=ec, measured_seconds_per_call=per_call,
+            stages_without_measurement=[t for t in STAGE_TAGS if t not in measured_tags],
             round0_hours_by_stage={t: round(v / 3600, 2) for t, v in r0.items()},
             round0_hours=round(r0_total / 3600, 2), round0_hours_incl_model_loads=round(total_round0 / 3600, 2),
             keep_rate_measured=round(keep_rate, 4),
@@ -1799,9 +2180,54 @@ def build_smoke_summary(args, out_dir: Path, t_start: float, rounds_run: int, n_
               f"{proj['projected_total_hours_measured_keep_rate']} h total", flush=True)
         for name, s in proj["scenarios"].items():
             print(f"  scenario {name}: keep_rate={s['assumed_keep_rate']} extra_rounds={s['extra_rounds_needed']} "
+                  f"rounds={s['rounds_used_capped']} expected_kept={s['expected_kept_capped']} "
                   f"-> {s['projected_total_hours']} h", flush=True)
+        if proj["stages_without_measurement"]:
+            print(f"  WARNING: no smoke calls measured for {proj['stages_without_measurement']}; "
+                  f"projection excludes them", flush=True)
     print(f"wrote {out_dir / 'smoke_summary.json'}", flush=True)
     return summary
+
+
+def preserve_v1_artifacts(out_dir: Path):
+    """v2: rename the previous qa.parquet (v1) to qa_v1.parquet and keep v1 side files."""
+    qa_path = out_dir / "qa.parquet"
+    if qa_path.exists():
+        try:
+            old_ver = str(pd.read_parquet(qa_path, columns=["prompt_version"])["prompt_version"].iloc[0])
+        except Exception:
+            old_ver = ""
+        if old_ver != PROMPT_VERSION:
+            bak = out_dir / "qa_v1.parquet"
+            if not bak.exists():
+                qa_path.replace(bak)
+                print(f"preserved previous qa.parquet (prompt_version={old_ver!r}) as {bak.name}", flush=True)
+            else:
+                print(f"WARNING: {bak.name} already exists; previous qa.parquet (prompt_version={old_ver!r}) "
+                      f"will be replaced by {PROMPT_VERSION}", flush=True)
+    for src_name, dst_name in (("qa_log.jsonl", "qa_v1_log.jsonl"),
+                               ("questions_run.json", "questions_run_v1.json"),
+                               ("build_report.md", "build_report_v1.md"),
+                               ("questions_per_doc.csv", "questions_per_doc_v1.csv"),
+                               ("README_unpc.md", "README_unpc_v1.md")):
+        src, dst = out_dir / src_name, out_dir / dst_name
+        if src.exists() and not dst.exists():
+            shutil.copy2(src, dst)
+
+
+def check_required_models(gen_model_name: str, verify_model_name: str):
+    """v2 model policy: 14B generator + Nemo verifier only; never fall back to 7B models."""
+    for role, mid in (("generator", gen_model_name), ("verifier", verify_model_name)):
+        if mid.lower() in FORBIDDEN_7B_MODELS or re.search(r"(?<!\d)7b(?!\w)", mid.lower()):
+            raise SystemExit(
+                f"STOP: {role} model '{mid}' is 7B-class; prompt_version {PROMPT_VERSION} requires "
+                f"--gen-model {REQUIRED_GEN_MODEL} and --verify-model {REQUIRED_VERIFY_MODEL}. "
+                f"Do not fall back to 7B models.")
+    if gen_model_name != REQUIRED_GEN_MODEL or verify_model_name != REQUIRED_VERIFY_MODEL:
+        raise SystemExit(
+            f"STOP: prompt_version {PROMPT_VERSION} requires --gen-model {REQUIRED_GEN_MODEL} and "
+            f"--verify-model {REQUIRED_VERIFY_MODEL}; got generator '{gen_model_name}', "
+            f"verifier '{verify_model_name}'.")
 
 
 def run_questions(args):
@@ -1810,6 +2236,8 @@ def run_questions(args):
     smoke = int(args.limit_docs or 0) > 0
     out_dir = (UNPC / "smoke") if smoke else UNPC
     out_dir.mkdir(parents=True, exist_ok=True)
+    if not smoke:
+        preserve_v1_artifacts(out_dir)
     stats_reset_progress()
     sents, sel, docs = load_docs_sentences()
     if smoke:
@@ -1825,18 +2253,22 @@ def run_questions(args):
 
     gen_model_name = "stub" if args.backend == "stub" else args.gen_model
     verify_model_name = "stub" if args.backend == "stub" else (args.verify_model or args.gen_model)
+    if args.backend != "stub":
+        check_required_models(gen_model_name, verify_model_name)
     if args.backend == "hf":
         check_hf_models(gen_model_name, verify_model_name)
     if getattr(args, "load_in_4bit", False):
-        print("4-BIT MODE: linear layers quantised to NF4 (bitsandbytes); intended for 7B-class models "
-              "on a shared/thin MIG slice", flush=True)
+        print(f"4-BIT MODE: linear layers quantised to NF4 (bitsandbytes); generator {gen_model_name}, "
+              f"verifier {verify_model_name} (~9-12 GB VRAM per resident model)", flush=True)
+    print(f"models: generator={gen_model_name}, verifier={verify_model_name}, backend={args.backend}, "
+          f"prompt_version={PROMPT_VERSION}", flush=True)
 
     backend = make_backend(args)
     verify_backend = backend if verify_model_name == gen_model_name else make_backend_verify(args, verify_model_name)
 
     target = 10 ** 9 if smoke else args.target
     phase_wall: dict = defaultdict(float)
-    parse_stats: dict = {}
+    parse_stats: dict = {k: dict(attempted=0, parse_fail_first=0, parse_fail_final=0) for k in PARSE_STATS_KEYS}
 
     def merge_parse(key: str, ps: dict):
         cur = parse_stats.setdefault(key, dict(attempted=0, parse_fail_first=0, parse_fail_final=0))
@@ -1964,26 +2396,56 @@ def run_questions(args):
             c["question_en"] = q_origin if c["origin"] == "en" else q_other
             adapt_ok.append(c)
 
-        # ---- local verification: language ID, word count, lexical overlap ----
+        # ---- v2 local deterministic checks: word count, ar/en ratio, script purity, deictic, LID, overlap, unique evidence ----
         t_ph = time.time()
         checkable = []
         for c in adapt_ok:
             reason = None
-            for lang in ("ar", "en"):
-                q = c["question_" + lang]
-                ev = docs[c["doc_id"]][lang][c["sent_idx"]]
-                if not (WORD_COUNT_LO <= len(q.split()) <= WORD_COUNT_HI):
+            did = c["doc_id"]
+            q_ar, q_en = c["question_ar"], c["question_en"]
+            wc_ar, wc_en = len(q_ar.split()), len(q_en.split())
+            c["word_count_ar"], c["word_count_en"] = wc_ar, wc_en
+            for lang, wc in (("ar", wc_ar), ("en", wc_en)):
+                if not (WORD_COUNT_LO <= wc <= WORD_COUNT_HI):
                     reason = f"rejected_word_count_{lang}"
                     break
-                lab, prob = lid.predict(q)
-                if lab != lang or prob < LID_MIN:
-                    reason = f"rejected_language_id_{lang}"
-                    break
-                ov = overlap_jaccard(q, ev, lang)
-                c["overlap_" + lang] = round(ov, 4)
-                if ov > OVERLAP_MAX:
-                    reason = f"rejected_lexical_overlap_{lang}"
-                    break
+            if reason is None:
+                ratio = wc_ar / max(1, wc_en)
+                c["word_count_ratio"] = round(ratio, 4)
+                if not (WORD_RATIO_LO <= ratio <= WORD_RATIO_HI):
+                    reason = "rejected_word_count_ratio"
+            if reason is None:
+                for lang in ("ar", "en"):
+                    if not script_purity_ok(c["question_" + lang], lang):
+                        reason = f"rejected_script_purity_{lang}"
+                        break
+            if reason is None:
+                for lang in ("ar", "en"):
+                    if is_deictic(c["question_" + lang], lang):
+                        reason = f"rejected_deictic_{lang}"
+                        break
+            if reason is None:
+                for lang in ("ar", "en"):
+                    lab, prob = lid.predict(c["question_" + lang])
+                    c[f"lid_prob_{lang}"] = round(float(prob), 4)
+                    c[f"lid_lab_{lang}"] = lab
+                    if lab != lang or prob < LID_MIN:
+                        reason = f"rejected_language_id_{lang}"
+                        break
+            if reason is None:
+                for lang in ("ar", "en"):
+                    ev = docs[did][lang][c["sent_idx"]]
+                    ov = overlap_jaccard(c["question_" + lang], ev, lang)
+                    c["overlap_" + lang] = round(ov, 4)
+                    if ov > OVERLAP_MAX:
+                        reason = f"rejected_lexical_overlap_{lang}"
+                        break
+            if reason is None:
+                other_a = evindex.appears_elsewhere(did, "ar", docs[did]["ar"][c["sent_idx"]])
+                other_e = evindex.appears_elsewhere(did, "en", docs[did]["en"][c["sent_idx"]])
+                if other_a or other_e:
+                    c["shared_with"] = other_a or other_e
+                    reason = "rejected_evidence_shared"
             if reason:
                 c["outcome"] = reason
                 log_rows.append(c)
@@ -1992,59 +2454,185 @@ def run_questions(args):
         phase_wall["local_checks"] += time.time() - t_ph
         n_checkable += len(checkable)
 
-        # ---- LLM answerability verification (blind to the anchor position, per language) ----
-        v_map: dict = defaultdict(dict)
+        # ---- v2 verification (a): blind independent answer + anchor index + answer agreement, per language ----
+        cur = checkable
         for lang in ("ar", "en"):
+            if not cur:
+                break
             t_ph = time.time()
-            v_prompts = [prompt_verify(docs[c["doc_id"]], c, lang, c["question_" + lang]) for c in checkable]
-            v_res, _, v_ps = run_structured(verify_backend, v_prompts, valid_verify, temperature=0.0,
+            v_prompts = [prompt_verify_answer(docs[c["doc_id"]], c, lang, c["question_" + lang]) for c in cur]
+            v_res, _, v_ps = run_structured(verify_backend, v_prompts, valid_verify_answer, temperature=0.0,
                                             max_new_tokens=args.max_verify_tokens, tag="verify")
             phase_wall[f"verify_{lang}"] += time.time() - t_ph
             merge_parse(f"verify_{lang}", v_ps)
-            for c, v in zip(checkable, v_res):
-                v_map[c["qa_id"]][lang] = v
-
-        # ---- final checks (d) and acceptance ----
-        t_ph = time.time()
-        for c in checkable:
-            vid = c["qa_id"]
-            did = c["doc_id"]
-            win, k_anchor = fmt_window(docs[did], c["sent_idx"], "ar")
-            _, k_anchor_en = fmt_window(docs[did], c["sent_idx"], "en")
-            passed = True
-            for lang, k_anchor_l in (("ar", k_anchor), ("en", k_anchor_en)):
-                v = v_map[vid].get(lang)
+            stage_ok, judge = [], []
+            for c, v in zip(cur, v_res):
+                did = c["doc_id"]
+                _, k_anchor = fmt_window(docs[did], c["sent_idx"], lang)
                 if v is None:
                     c["outcome"] = f"rejected_verify_parse_{lang}"
-                    passed = False
-                    break
-                c["answerable_" + lang] = bool(v["answerable"])
-                if not v["answerable"]:
+                    log_rows.append(c)
+                    continue
+                c["verify_answer_" + lang] = v["answer"] or ""
+                if v["index"] is None:
                     c["outcome"] = f"rejected_not_answerable_{lang}"
-                    passed = False
-                    break
-                if v["index"] != k_anchor_l:
+                    log_rows.append(c)
+                    continue
+                c[f"verify_index_{lang}"] = int(v["index"])
+                if int(v["index"]) != k_anchor:
                     c["outcome"] = f"rejected_wrong_index_{lang}"
-                    passed = False
-                    break
-            if passed:
-                ta = docs[did]["ar"][c["sent_idx"]]
-                te = docs[did]["en"][c["sent_idx"]]
-                other_a = evindex.appears_elsewhere(did, "ar", ta)
-                other_e = evindex.appears_elsewhere(did, "en", te)
-                if other_a or other_e:
-                    c["outcome"] = "rejected_evidence_shared"
-                    c["shared_with"] = other_a or other_e
-                    passed = False
-            if not passed:
-                log_rows.append(c)
-                continue
+                    log_rows.append(c)
+                    continue
+                if lang == c["origin"]:
+                    f1 = answer_token_f1(c["verify_answer_" + lang], c["answer"], lang)
+                    c["answer_f1_" + lang] = round(float(f1), 4)
+                    if f1 >= ANSWER_F1_MIN:
+                        c[f"answer_match_{lang}"] = "f1"
+                        c["answerable_" + lang] = True
+                        stage_ok.append(c)
+                        continue
+                judge.append(c)
+            if judge:
+                t_ph = time.time()
+                j_prompts = [prompt_same_answer(c["question_ar"] if c["origin"] == "ar" else c["question_en"],
+                                                c["answer"], c["verify_answer_" + lang],
+                                                c["origin"], lang) for c in judge]
+                j_res, _, j_ps = run_structured(verify_backend, j_prompts, valid_yes_no, temperature=0.0,
+                                                max_new_tokens=args.max_yesno_tokens, tag="same_answer")
+                phase_wall["same_answer_" + lang] += time.time() - t_ph
+                merge_parse(f"same_answer_{lang}", j_ps)
+                for c, j in zip(judge, j_res):
+                    if j is None:
+                        c["outcome"] = f"rejected_same_answer_parse_{lang}"
+                        log_rows.append(c)
+                    elif not j["yes"]:
+                        c["outcome"] = f"rejected_answer_mismatch_{lang}"
+                        log_rows.append(c)
+                    else:
+                        c[f"answer_match_{lang}"] = "llm"
+                        c["answerable_" + lang] = True
+                        stage_ok.append(c)
+            cur = stage_ok
+
+        # ---- v2 verification (b): presupposition (question assumes facts not stated in the passage?), per language ----
+        for lang in ("ar", "en"):
+            if not cur:
+                break
+            t_ph = time.time()
+            p_prompts = [prompt_presupposition(docs[c["doc_id"]], c, lang, c["question_" + lang]) for c in cur]
+            p_res, _, p_ps = run_structured(verify_backend, p_prompts, valid_yes_no, temperature=0.0,
+                                            max_new_tokens=args.max_yesno_tokens, tag="presupp")
+            phase_wall[f"presupposition_{lang}"] += time.time() - t_ph
+            merge_parse(f"presupp_{lang}", p_ps)
+            nxt = []
+            for c, v in zip(cur, p_res):
+                if v is None:
+                    c["outcome"] = f"rejected_presupposition_parse_{lang}"
+                    log_rows.append(c)
+                elif v["yes"]:
+                    c["outcome"] = f"rejected_presupposition_{lang}"
+                    log_rows.append(c)
+                else:
+                    nxt.append(c)
+            cur = nxt
+
+        # ---- v2 verification (c): specificity (would it identify this passage among thousands of UN docs?), per language ----
+        for lang in ("ar", "en"):
+            if not cur:
+                break
+            t_ph = time.time()
+            s_prompts = [prompt_specificity(docs[c["doc_id"]], c, lang, c["question_" + lang]) for c in cur]
+            s_res, _, s_ps = run_structured(verify_backend, s_prompts, valid_yes_no, temperature=0.0,
+                                            max_new_tokens=args.max_yesno_tokens, tag="specific")
+            phase_wall[f"specificity_{lang}"] += time.time() - t_ph
+            merge_parse(f"specific_{lang}", s_ps)
+            nxt = []
+            for c, v in zip(cur, s_res):
+                if v is None:
+                    c["outcome"] = f"rejected_specificity_parse_{lang}"
+                    log_rows.append(c)
+                elif not v["yes"]:
+                    c["outcome"] = f"rejected_insufficient_specificity_{lang}"
+                    log_rows.append(c)
+                else:
+                    nxt.append(c)
+            cur = nxt
+
+        # ---- v2 verification (d): Arabic fluency ----
+        if cur:
+            t_ph = time.time()
+            fl_prompts = [prompt_arabic_fluency(c["question_ar"]) for c in cur]
+            fl_res, _, fl_ps = run_structured(verify_backend, fl_prompts, valid_yes_no, temperature=0.0,
+                                              max_new_tokens=args.max_yesno_tokens, tag="fluency")
+            phase_wall["fluency"] += time.time() - t_ph
+            merge_parse("fluency", fl_ps)
+            nxt = []
+            for c, v in zip(cur, fl_res):
+                if v is None:
+                    c["outcome"] = "rejected_fluency_parse"
+                    log_rows.append(c)
+                elif not v["yes"]:
+                    c["outcome"] = "rejected_arabic_fluency"
+                    log_rows.append(c)
+                else:
+                    nxt.append(c)
+            cur = nxt
+
+        # ---- v2 verification (e): adaptation faithfulness (back-translate adapted -> origin, then judge) ----
+        if cur:
+            t_ph = time.time()
+            bt_prompts = []
+            for c in cur:
+                tlang = "en" if c["origin"] == "ar" else "ar"
+                bt_prompts.append(prompt_backtranslate(c["question_" + tlang], tlang, c["origin"]))
+            bt_res, _, bt_ps = run_structured(verify_backend, bt_prompts, valid_translation, temperature=0.0,
+                                              max_new_tokens=args.max_verify_tokens, tag="backtrans")
+            phase_wall["backtranslation"] += time.time() - t_ph
+            merge_parse("backtrans", bt_ps)
+            bt_ok = []
+            for c, bt in zip(cur, bt_res):
+                if bt is None:
+                    c["outcome"] = "rejected_backtrans_parse"
+                    log_rows.append(c)
+                    continue
+                c["back_translation"] = bt["translation"]
+                bt_ok.append(c)
+            if bt_ok:
+                t_ph = time.time()
+                f_prompts = []
+                for c in bt_ok:
+                    tlang = "en" if c["origin"] == "ar" else "ar"
+                    q_origin = c["question_ar"] if c["origin"] == "ar" else c["question_en"]
+                    q_adapt = c["question_" + tlang]
+                    f_prompts.append(prompt_faithful(c["origin"], tlang, q_origin, q_adapt, c["back_translation"]))
+                f_res, _, f_ps = run_structured(verify_backend, f_prompts, valid_yes_no, temperature=0.0,
+                                                max_new_tokens=args.max_yesno_tokens, tag="faithful")
+                phase_wall["faithful"] += time.time() - t_ph
+                merge_parse("faithful", f_ps)
+                nxt = []
+                for c, v in zip(bt_ok, f_res):
+                    if v is None:
+                        c["outcome"] = "rejected_faithful_parse"
+                        log_rows.append(c)
+                    elif not v["yes"]:
+                        c["outcome"] = "rejected_unfaithful_adapt"
+                        log_rows.append(c)
+                    else:
+                        c["faithful_adapt"] = True
+                        nxt.append(c)
+                cur = nxt
+            else:
+                cur = []
+
+        # ---- final acceptance ----
+        t_ph = time.time()
+        for c in cur:
             decision = accept_policy(c, accepted, doc_kept, args, target)
             c["outcome"] = "kept" if decision == "keep" else decision
             log_rows.append(c)
             if decision == "keep":
                 accepted.append(c)
-                doc_kept[did] += 1
+                doc_kept[c["doc_id"]] += 1
         phase_wall["acceptance"] += time.time() - t_ph
 
         total = len(accepted)
@@ -2078,6 +2666,9 @@ def run_questions(args):
             gen_model=gen_model_name, verify_model=verify_model_name, prompt_version=PROMPT_VERSION,
             answerable_ar=bool(c.get("answerable_ar")), answerable_en=bool(c.get("answerable_en")),
             overlap_ar=float(c.get("overlap_ar", np.nan)), overlap_en=float(c.get("overlap_en", np.nan)),
+            verify_answer_ar=str(c.get("verify_answer_ar", "")),
+            verify_answer_en=str(c.get("verify_answer_en", "")),
+            faithful_adapt=bool(c.get("faithful_adapt", False)),
         ))
     qa = pd.DataFrame(rows, columns=QA_COLUMNS)
     qa["top1_score"] = qa["top1_score"].astype("float64")
@@ -2090,6 +2681,9 @@ def run_questions(args):
     qa["answerable_en"] = qa["answerable_en"].astype(bool)
     qa["overlap_ar"] = qa["overlap_ar"].astype("float64")
     qa["overlap_en"] = qa["overlap_en"].astype("float64")
+    qa["verify_answer_ar"] = qa["verify_answer_ar"].astype(str)
+    qa["verify_answer_en"] = qa["verify_answer_en"].astype(str)
+    qa["faithful_adapt"] = qa["faithful_adapt"].astype(bool)
     write_parquet(qa, out_dir / "qa.parquet")
     with open(out_dir / "qa_log.jsonl", "w", encoding="utf-8") as f:
         for c in log_rows:
@@ -2099,6 +2693,14 @@ def run_questions(args):
     bsc = list(getattr(backend, "batch_size_changes", []))
     if verify_backend is not backend:
         bsc += list(getattr(verify_backend, "batch_size_changes", []))
+    final_total = len(accepted)
+    final_n_ar = sum(1 for a in accepted if a["provenance"] == "generated_ar")
+    final_balanced = final_total > 0 and abs(final_n_ar - (final_total - final_n_ar)) <= PROVENANCE_TOL * final_total
+    final_docs = len({a["doc_id"] for a in accepted})
+    target_met = bool(final_total >= args.target and final_balanced and final_docs >= MIN_DOCS_WITH_QUESTIONS)
+    stop_reason = ("smoke_test" if smoke else
+                   "target_met" if target_met else
+                   "max_rounds_reached" if rounds_run >= args.max_rounds else "stopped")
     run_info = dict(
         finished_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
         runtime_seconds=round(time.time() - t_start, 1),
@@ -2107,6 +2709,7 @@ def run_questions(args):
         prompt_version=PROMPT_VERSION, temperature_gen=args.temperature_gen,
         target=args.target, max_rounds=args.max_rounds, rounds_run=rounds_run,
         limit_docs=int(args.limit_docs or 0), smoke=smoke,
+        stop_reason=stop_reason, target_met=False if smoke else target_met,
         n_kept=len(accepted), outcomes=dict(outcomes),
         per_provenance=dict(Counter(a["provenance"] for a in accepted)),
         per_style=dict(Counter(a["style"] for a in accepted)),
@@ -2132,7 +2735,8 @@ def make_backend_verify(args, verify_model: str):
         base = args.api_base or os.environ.get("UNPC_API_BASE", "https://api.openai.com/v1")
         return ApiBackend(verify_model, base, args.api_key_env, workers=args.workers)
     return HFBackend(verify_model, dtype=args.dtype, batch_size=args.batch_size,
-                     load_in_4bit=bool(getattr(args, "load_in_4bit", False)))
+                     load_in_4bit=bool(getattr(args, "load_in_4bit", False)),
+                     min_free_gb=gpu_min_free_gb(args))
 
 
 def _read_jsonl(path: Path):
@@ -2171,6 +2775,7 @@ QA_COLUMNS = [
     "split", "evidence_line_id", "evidence_text_ar", "evidence_text_en", "evidence_sent_idx_ar",
     "evidence_sent_idx_en", "query_style", "question_provenance", "gen_model", "verify_model",
     "prompt_version", "answerable_ar", "answerable_en", "overlap_ar", "overlap_en",
+    "verify_answer_ar", "verify_answer_en", "faithful_adapt",
 ]
 
 AUDIT_COLUMNS = ["qa_id", "question_ar", "question_en", "evidence_text_ar", "evidence_text_en",
@@ -2184,20 +2789,32 @@ AUDIT_COLUMNS = ["qa_id", "question_ar", "question_en", "evidence_text_ar", "evi
 # ======================================================================================
 def write_audit_sheet():
     qa = pd.read_parquet(UNPC / "qa.parquet")
+    ver = str(qa["prompt_version"].iloc[0]) if len(qa) else PROMPT_VERSION
+    is_v1 = ver in ("v1", "unpc_q_v1")
+    out_name = "audit_sheet_unpc.csv" if is_v1 else f"audit_sheet_unpc_{ver}.csv"
+    seed_key = "audit_sheet" if is_v1 else f"audit_sheet_{ver}"
     rows = []
     for prov in ("generated_ar", "generated_en"):
         pool = qa[qa.question_provenance == prov].sort_values("qa_id")
         n = min(50, len(pool))
-        rng = rng_for(SEED, "audit_sheet", prov)
+        rng = rng_for(SEED, seed_key, prov)
         idx = sorted(rng.sample(range(len(pool)), n))
         rows.extend(pool.iloc[idx].to_dict("records"))
-    with open(UNPC / "audit_sheet_unpc.csv", "w", encoding="utf-8-sig", newline="") as f:
+    chosen = {r["qa_id"] for r in rows}
+    if len(rows) < 100:
+        rest = qa[~qa.qa_id.isin(chosen)].sort_values("qa_id")
+        need = min(100 - len(rows), len(rest))
+        if need > 0:
+            rng = rng_for(SEED, seed_key, "topup")
+            idx = sorted(rng.sample(range(len(rest)), need))
+            rows.extend(rest.iloc[idx].to_dict("records"))
+    with open(UNPC / out_name, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(AUDIT_COLUMNS)
         for r in rows:
             w.writerow([r["qa_id"], r["question_ar"], r["question_en"], r["evidence_text_ar"],
                         r["evidence_text_en"]] + [""] * 6)
-    print(f"wrote {UNPC / 'audit_sheet_unpc.csv'} ({len(rows)} rows)")
+    print(f"wrote {UNPC / out_name} ({len(rows)} rows)")
 
 
 def write_reports():
@@ -2280,6 +2897,63 @@ def write_reports():
                      qa.gold_doc_id.unique(), "year_bin"].value_counts().sort_index().items()))
     lines.append("- overlap (3-gram Jaccard): AR median %.3f, max %.3f; EN median %.3f, max %.3f" % (
         qa.overlap_ar.median(), qa.overlap_ar.max(), qa.overlap_en.median(), qa.overlap_en.max()))
+    va_ar = qa.verify_answer_ar.astype(str).str.strip()
+    va_en = qa.verify_answer_en.astype(str).str.strip()
+    lines.append(f"- verify_v2 columns: verify_answer_ar non-empty {int((va_ar != '').sum())}/{len(qa)}, "
+                 f"verify_answer_en non-empty {int((va_en != '').sum())}/{len(qa)}, "
+                 f"faithful_adapt True {int(qa.faithful_adapt.astype(bool).sum())}/{len(qa)}")
+    wcr = pd.to_numeric(logs_df.get("word_count_ratio", pd.Series(dtype=float)), errors="coerce").dropna() \
+        if len(logs_df) else pd.Series(dtype=float)
+    if len(wcr):
+        lines.append(f"- word-count ratio ar/en over candidates that reached local checks: min {wcr.min():.3f}, "
+                     f"median {wcr.median():.3f}, max {wcr.max():.3f} (allowed [{WORD_RATIO_LO}, {WORD_RATIO_HI}])")
+    af_cols = [c for c in ("answer_f1_ar", "answer_f1_en") if c in logs_df.columns]
+    for col in af_cols:
+        s = pd.to_numeric(logs_df[col], errors="coerce").dropna()
+        if len(s):
+            lines.append(f"- {col} (verifier vs generator answer, same language): n={len(s)}, "
+                         f"min {s.min():.3f}, median {s.median():.3f}, max {s.max():.3f}, "
+                         f">= {ANSWER_F1_MIN}: {int((s >= ANSWER_F1_MIN).sum())} (accepted by F1)")
+
+    oc_all = run["outcomes"]
+    lines += ["", "### Counts per verification rule (v2; rejected = candidates stopped by that rule)", "",
+              "| rule | rejected |", "|---|---|"]
+    rule_rows = [
+        ("anchor rule: bare meeting header / date / place / list lead-in (v2)", "rejected_anchor_header"),
+        ("fact-bearing judge: not fact-bearing", "rejected_not_fact_bearing"),
+        ("fact-bearing judge: parse failure", "rejected_fact_parse"),
+        ("word count 3-25", "rejected_word_count_ar", "rejected_word_count_en"),
+        ("word-count ratio ar/en in [0.5, 2.0] (v2)", "rejected_word_count_ratio"),
+        ("script purity (v2)", "rejected_script_purity_ar", "rejected_script_purity_en"),
+        ("deictic wording (v2)", "rejected_deictic_ar", "rejected_deictic_en"),
+        ("language ID fastText >= 0.8", "rejected_language_id_ar", "rejected_language_id_en"),
+        ("lexical overlap 3-gram Jaccard <= 0.30", "rejected_lexical_overlap_ar", "rejected_lexical_overlap_en"),
+        ("evidence unique across documents", "rejected_evidence_shared"),
+        ("(a) independent answer: not answerable", "rejected_not_answerable_ar", "rejected_not_answerable_en"),
+        ("(a) independent answer: wrong sentence index", "rejected_wrong_index_ar", "rejected_wrong_index_en"),
+        ("(a) independent answer: parse failure", "rejected_verify_parse_ar", "rejected_verify_parse_en"),
+        ("(a) answer agreement: same-answer parse failure", "rejected_same_answer_parse_ar",
+         "rejected_same_answer_parse_en"),
+        ("(a) answer agreement: answer mismatch", "rejected_answer_mismatch_ar", "rejected_answer_mismatch_en"),
+        ("(b) presupposition: assumes unstated facts", "rejected_presupposition_ar", "rejected_presupposition_en"),
+        ("(b) presupposition: parse failure", "rejected_presupposition_parse_ar", "rejected_presupposition_parse_en"),
+        ("(c) specificity: insufficient", "rejected_insufficient_specificity_ar",
+         "rejected_insufficient_specificity_en"),
+        ("(c) specificity: parse failure", "rejected_specificity_parse_ar", "rejected_specificity_parse_en"),
+        ("(d) Arabic fluency: rejected (v2)", "rejected_arabic_fluency"),
+        ("(d) Arabic fluency: parse failure (v2)", "rejected_fluency_parse"),
+        ("(e) adaptation faithfulness: unfaithful (v2)", "rejected_unfaithful_adapt"),
+        ("(e) adaptation faithfulness: back-translation parse failure (v2)", "rejected_backtrans_parse"),
+        ("(e) adaptation faithfulness: judge parse failure (v2)", "rejected_faithful_parse"),
+    ]
+    for label, *keys in rule_rows:
+        lines.append(f"| {label} | {int(sum(int(oc_all.get(k, 0)) for k in keys))} |")
+    lines.append(f"| kept | {int(run['n_kept'])} |")
+    policy = {k: int(v) for k, v in oc_all.items() if k.startswith("not_kept_")}
+    if policy:
+        lines.append("- not accepted by policy (not rule failures): "
+                     + ", ".join(f"{k} {v}" for k, v in sorted(policy.items())))
+    lines.append(f"- stop reason: {run.get('stop_reason', '')}; target met: {run.get('target_met')}")
     lines += ["", "### Candidate outcomes (every drawn anchor / generated item, cumulative over rounds)", "",
               "| outcome | count |", "|---|---|"]
     for k, v in sorted(run["outcomes"].items(), key=lambda kv: (-kv[1], kv[0])):
@@ -2331,12 +3005,16 @@ def write_reports():
     # ---------- rejection reasons per language ----------
     lines += ["", "### Rejection reasons per language (verification check that failed, ar / en side)", "",
               "| reason | ar | en | total |", "|---|---|---|---|"]
-    for base in ("rejected_word_count", "rejected_language_id", "rejected_lexical_overlap",
-                 "rejected_not_answerable", "rejected_wrong_index", "rejected_verify_parse"):
+    for base in ("rejected_word_count", "rejected_script_purity", "rejected_deictic", "rejected_language_id",
+                 "rejected_lexical_overlap", "rejected_not_answerable", "rejected_wrong_index",
+                 "rejected_verify_parse", "rejected_same_answer_parse", "rejected_answer_mismatch",
+                 "rejected_presupposition", "rejected_presupposition_parse", "rejected_insufficient_specificity",
+                 "rejected_specificity_parse"):
         a = int(run["outcomes"].get(f"{base}_ar", 0))
         e = int(run["outcomes"].get(f"{base}_en", 0))
         lines.append(f"| {base} | {a} | {e} | {a + e} |")
-    lines += ["", "Checks run ar then en and stop at the first failure, so an ar failure hides the en check for that item.", ""]
+    lines += ["", "Within each rule the ar side is checked before the en side and a rejected item skips all later "
+              "checks, so a failure on one side hides the later checks for that item.", ""]
     lines += ["### Rejection reasons per language side x provenance", "",
               "| outcome | generated_ar candidates | generated_en candidates |", "|---|---|---|"]
     if len(logs_df) and "provenance" in logs_df.columns and "outcome" in logs_df.columns:
@@ -2355,29 +3033,36 @@ def write_reports():
     # ---------- JSON parse-failure rate ----------
     ps = run.get("parse_stats") or {}
     lines += ["### JSON parse-failure rate", "",
-              "Structured calls (fact, generate, adapt, verify) are retried up to 2 times (nonce 1, 2) when the reply "
-              "is not valid JSON in the required schema; a final failure rejects the item.", "",
+              "Structured calls (fact, generate, adapt, verify_answer, same_answer, presupposition, specificity, "
+              "fluency, back-translation, faithfulness judge) are retried up to 2 times (nonce 1, 2) when the "
+              "reply is not valid JSON in the required schema; a final failure rejects the item.", "",
               "| stage | calls | first-attempt parse failures | rate | final failures after 2 retries | rate |",
               "|---|---|---|---|---|---|"]
-    for key in ("fact", "generate", "adapt", "verify_ar", "verify_en"):
+    keys = list(PARSE_STATS_KEYS) + [k for k in ps if k not in PARSE_STATS_KEYS]
+    any_row = False
+    for key in keys:
         d = ps.get(key)
         if d is None:
             continue
+        any_row = True
         att = int(d.get("attempted", 0))
         ff = int(d.get("parse_fail_first", 0))
         ffin = int(d.get("parse_fail_final", 0))
         lines.append(f"| {key} | {att} | {ff} | {100 * ff / max(1, att):.2f}% | {ffin} | "
                      f"{100 * ffin / max(1, att):.2f}% |")
-    if not ps:
+    if not any_row:
         lines.append("| (no parse_stats recorded in questions_run.json) | | | | | |")
     lines.append("")
 
     lines.append("### Local filters (diagnostics over all candidates that reached each stage)")
-    for col in ("overlap_ar", "overlap_en"):
-        if col in logs_df:
-            s = pd.to_numeric(logs_df[col], errors="coerce").dropna()
-            if len(s):
-                lines.append(f"- {col}: n={len(s)}, median {s.median():.3f}, max {s.max():.3f}")
+    if len(logs_df):
+        for col in ("overlap_ar", "overlap_en", "word_count_ratio", "word_count_ar", "word_count_en",
+                    "answer_f1_ar", "answer_f1_en", "lid_prob_ar", "lid_prob_en"):
+            if col in logs_df:
+                s = pd.to_numeric(logs_df[col], errors="coerce").dropna()
+                if len(s):
+                    lines.append(f"- {col}: n={len(s)}, min {s.min():.3f}, median {s.median():.3f}, "
+                                 f"max {s.max():.3f}")
     lines += ["", "## LLM usage", "",
               f"- backend: {run['backend']}{' (4-bit NF4)' if run.get('load_in_4bit') else ''}; "
               f"generator: {run['gen_model']}; verifier: {run['verify_model']}; "
@@ -2394,11 +3079,14 @@ def write_reports():
     print("wrote", UNPC / "build_report.md")
 
     # ---------- README_unpc.md ----------
+    qa_v1_path = UNPC / "qa_v1.parquet"
+    v1_rows = len(pd.read_parquet(qa_v1_path, columns=["qa_id"])) if qa_v1_path.exists() else ""
     rd = f"""# UNPC parallel Arabic-English retrieval benchmark (data card)
 
 This directory holds a second, independent test corpus for the chunking x language study:
 300 document pairs from the **United Nations Parallel Corpus v1.0**, aligned sentence by
-sentence, with 1,000+ LLM-written and machine-verified questions in Arabic and English.
+sentence, with {len(qa)} LLM-written and machine-verified questions in Arabic and English
+(prompt_version {PROMPT_VERSION}; the earlier v1 questions are kept in `qa_v1.parquet`).
 
 ## Source and acknowledgement
 
@@ -2421,8 +3109,9 @@ sentence, with 1,000+ LLM-written and machine-verified questions in Arabic and E
 |---|---|---|
 | `corpus.parquet` | {len(corpus)} | 300 documents x 2 languages. Columns: `doc_id` (`unpc:<year>-<symbol path>`), `corpus` (`unpc`), `lang` (`ar`/`en`), `title` (the UN document symbol; the bitext carries no titles), `text` (= sentence texts joined by `"\\n\\n"`), `n_articles` (0), `source` (`un_official`), `n_sentences`, `n_tokens_e5` (e5-large tokenizer over `text`), `year` (1990-2014), `symbol`, `doc_type` (`document`, `summary_record`, `verbatim_record`, `working_paper`, `draft_proposal`, `information_note`). |
 | `sentences.parquet` | {len(pd.read_parquet(UNPC / 'sentences.parquet'))} | One row per aligned sentence per language: `doc_id, lang, sent_idx, line_id, text`. `line_id = "<doc_id>:L<sent_idx:05d>"` is identical for the Arabic and English sentence of a pair. |
-| `qa.parquet` | {len(qa)} | Kept questions only. Columns: `qa_id` (`unpc:<doc_seq:03d>:s<sent_idx:05d>`), `corpus` (`unpc`), `answer` (origin-language answer), `question` (= `question_ar` or `question_en` in the origin language), `question_lang` (origin language), `gold_doc_id`, `gold_lang` (= origin language; the gold document exists in both languages), `gold_article` (`""`), `top1_score`/`top2_score`/`margin` (NaN, not applicable), `keep` (True), `question_ar`, `question_en`, `split` (`dev`/`test`), `evidence_line_id`, `evidence_text_ar`, `evidence_text_en` (exact sentence texts from `sentences.parquet`), `evidence_sent_idx_ar`, `evidence_sent_idx_en`, `query_style` (`natural`/`keyword`), `question_provenance` (`generated_ar`/`generated_en`; the other language is adapted, not translated), `gen_model`, `verify_model`, `prompt_version`, `answerable_ar`, `answerable_en`, `overlap_ar`, `overlap_en`. |
-| `audit_sheet_unpc.csv` | 100 | UTF-8 with BOM; 50 rows `generated_ar` + 50 rows `generated_en` drawn at random (seed {SEED}); columns `{', '.join(AUDIT_COLUMNS)}`; the six HUMAN_* columns are empty for hand review. |
+| `qa.parquet` | {len(qa)} | Kept questions only (prompt_version `{PROMPT_VERSION}`). Columns: `qa_id` (`unpc:<doc_seq:03d>:s<sent_idx:05d>`), `corpus` (`unpc`), `answer` (origin-language answer), `question` (= `question_ar` or `question_en` in the origin language), `question_lang` (origin language), `gold_doc_id`, `gold_lang` (= origin language; the gold document exists in both languages), `gold_article` (`""`), `top1_score`/`top2_score`/`margin` (NaN, not applicable), `keep` (True), `question_ar`, `question_en`, `split` (`dev`/`test`), `evidence_line_id`, `evidence_text_ar`, `evidence_text_en` (exact sentence texts from `sentences.parquet`), `evidence_sent_idx_ar`, `evidence_sent_idx_en`, `query_style` (`natural`/`keyword`), `question_provenance` (`generated_ar`/`generated_en`; the other language is adapted, not translated), `gen_model`, `verify_model`, `prompt_version` (`v2`), `answerable_ar`, `answerable_en`, `overlap_ar`, `overlap_en`, `verify_answer_ar`, `verify_answer_en` (blind verifier answers, non-empty), `faithful_adapt` (True: back-translation judged to keep the same information need). |
+| `qa_v1.parquet` | {v1_rows} | Superseded `prompt_version` v1 questions (produced with 7B 4-bit models), kept for comparison; not used by the benchmark. v1 side files are kept as `qa_v1_log.jsonl`, `questions_run_v1.json`, `build_report_v1.md`, `questions_per_doc_v1.csv`, `README_unpc_v1.md`. |
+| `audit_sheet_unpc_v2.csv` | 100 | UTF-8 with BOM; 50 rows `generated_ar` + 50 rows `generated_en` drawn at random from `qa.parquet` (seed {SEED}, key `audit_sheet_v2`); columns `{', '.join(AUDIT_COLUMNS)}`; the six HUMAN_* columns are empty for hand review. The v1 sheet is kept unchanged as `audit_sheet_unpc.csv`. |
 | `questions_per_doc.csv` | {len(per_doc)} | one row per selected document: `doc_id, doc_seq, symbol, year_bin, family, doc_type, n_kept, generated_ar, generated_en, natural, keyword` (kept questions per document, including documents with 0). |
 | `README_unpc.md` | | this data card |
 | `build_report.md` | | stage survival counts, percentiles, rejection reasons, LLM usage |
@@ -2472,26 +3161,53 @@ Only the questions and short answers are LLM output; all evidence is from the do
    {ANCHORS_PER_QUARTILE} unused sentences per quartile are drawn with `random.Random(sha1("{SEED}|anchor|<doc_id>|r"))`.
    Anchors already drawn in earlier rounds are excluded. An anchor is kept only if it has {ANCHOR_TOK_LO}-{ANCHOR_TOK_HI} e5 tokens
    in BOTH languages, does not start with a preambular/administrative formula in either language
-   (`Recalling...`, `Taking note...`, `Adopted by...`, Arabic `وإذ/إذ/ولما/وبينما/حيث ...`), and an LLM judge marks it
+   (`Recalling...`, `Taking note...`, `Adopted by...`, Arabic `وإذ/إذ/ولما/وبينما/حيث ...`), is not a bare meeting
+   header/date/place or a list lead-in ending with `:` in either language (v2 rule `is_anchor_header`, e.g.
+   `Held at Headquarters, New York, on ...`, `The meeting was called to order at ...`), and an LLM judge marks it
    **fact-bearing** (named entity, number, date, decision, obligation, definition, or specific action).
 2. **Origin and style.** `origin = Arabic if sha1(qa_id) % 2 == 0 else English`; `style = natural if sha1(qa_id + "|style") % 2 == 0 else keyword`.
 3. **Generation** (temperature {run.get('temperature_gen', 0.7)}). The generator sees the anchor sentence plus {CONTEXT_WINDOW} neighbouring
    sentences on each side in the origin language (numbered) and writes ONE query + short answer in the origin language, following
-   the prompt in `prompt_generate` (self-contained, answerable from the anchor, max 3 consecutive copied words, no document symbols,
-   requested style).
+   the prompt in `prompt_generate`: self-contained, answerable from the anchor sentence alone, must not assume any fact not
+   stated in the anchor sentence, never refers to `this`/`that`/`the document`/`the report`/`the study`, names the specific
+   subject (organisation, topic, year) so the passage can be identified among thousands of UN documents, max 3 consecutive
+   copied words, no document symbols, only the requested language and script, requested style (v2 rules).
 4. **Adaptation** ({run.get('temperature_gen', 0.7)}). The generator sees the origin query, the answer and the window in the other language
-   and expresses the same information need naturally in that language (explicitly not a literal translation).
-5. **Verification** (all checks per language; temperature 0):
-   (a) fastText `{LID_MODEL_NAME}` language id == target language and probability >= {LID_MIN}; {WORD_COUNT_LO}-{WORD_COUNT_HI} whitespace words;
-   (b) lexical overlap with the evidence sentence <= {OVERLAP_MAX}: Jaccard of word 3-grams after Arabic normalisation
-       (remove tashkeel/tatweel; alef forms -> ا; ى -> ي; ة -> ه; ؤ -> و; ئ -> ي; NFKC; case-fold) and identical tokenisation;
-   (c) blind answerability by a second call (verify model: `{run['verify_model']}`, prompt `prompt_verify`): sees only the window and the query,
-       returns `answerable` and 1-based `evidence_sentence_index`; kept only if answerable and index == anchor position;
-   (d) normalised evidence text does not occur in any other selected document (full-document substring check, both languages).
-6. **Acceptance.** At most {MAX_Q_PER_DOC} kept questions per document. Rounds continue (new anchors) until at least {TARGET_QUESTIONS}
-   questions over at least {MIN_DOCS_WITH_QUESTIONS} documents are kept, provenance shares are balanced within ±{int(PROVENANCE_TOL * 100)}%
-   (accepted set) and style shares are near 50/50 by construction. If the target is reached while provenance is imbalanced, further candidates
-   are accepted only from the minority provenance until the balance condition holds.
+   and expresses the same information need naturally in that language (explicitly not a literal translation), following the
+   same v2 rules (no unstated facts, no deictic references, specific subject, requested language and script), and the result
+   is checked for faithfulness in 5(e).
+5. **Verification (v2)** (all checks per language; ALL must pass; a failure rejects the candidate at that stage; temperature 0):
+   - deterministic: {WORD_COUNT_LO}-{WORD_COUNT_HI} whitespace words per question; word-count ratio ar/en in
+     [{WORD_RATIO_LO}, {WORD_RATIO_HI}]; **script purity**: Arabic characters only Arabic letters/diacritics, digits, spaces and
+     punctuation `؟ ، ؛ . , : ; - / ( ) % " '` (Latin only as standalone uppercase acronyms of 2-8 letters such as UN, UNHCR,
+     OHCHR; no other script), English characters only Latin script letters (ASCII) and ASCII digits/punctuation/spaces (no Arabic
+     or other scripts); **deictic filter**: English `this/that/these/those/the document/the report/the resolution/the study/the
+     paper`, Arabic `هذا هذه هذان ذلك تلك المذكور الوثيقة التقرير` (with attached و/ف/ب/ك/ل clitics); fastText `{LID_MODEL_NAME}`
+     language id == target language and probability >= {LID_MIN}; lexical overlap with the evidence sentence <= {OVERLAP_MAX}:
+     Jaccard of word 3-grams after Arabic normalisation (remove tashkeel/tatweel; alef forms -> ا; ى -> ي; ة -> ه; ؤ -> و; ئ -> ي;
+     NFKC; case-fold); normalised evidence text does not occur in any other selected document (full-document substring check,
+     both languages).
+   - (a) **Independent answer** (verify model `{run['verify_model']}`, prompt `prompt_verify_answer`): sees only the ±{CONTEXT_WINDOW}
+     window and the question (no anchor index) and returns `answer` + `evidence_sentence_index`; accepted only if
+     `evidence_sentence_index` == anchor position AND the verifier's answer agrees with the generator's answer (same-language
+     normalised token F1 >= {ANSWER_F1_MIN}, or a second short call `prompt_same_answer` answers yes; cross-language answers
+     always use the LLM judge).
+   - (b) **Presupposition** (`prompt_presupposition`): "Does the question assume facts that are not stated in the passage?"
+     yes/no -> reject "yes".
+   - (c) **Specificity** (`prompt_specificity`): "Would this question identify this passage among thousands of different UN
+     documents?" yes/no -> reject "no".
+   - (d) **Arabic fluency** (`prompt_arabic_fluency`): "Is this a fluent, grammatical Modern Standard Arabic search query?"
+     yes/no -> reject "no".
+   - (e) **Adaptation faithfulness** (`prompt_backtranslate` + `prompt_faithful`): back-translate the adapted question into the
+     origin language with the verifier, then ask whether the adapted question expresses the same information need as the origin
+     question (yes/no) -> reject "no".
+   The kept rows store `verify_answer_ar`, `verify_answer_en` and `faithful_adapt` (True).
+6. **Acceptance.** At most {MAX_Q_PER_DOC} kept questions per document. Rounds continue (new anchors, max {ANCHOR_ROUNDS} rounds)
+   until at least {TARGET_QUESTIONS} questions over at least {MIN_DOCS_WITH_QUESTIONS} documents are kept and provenance shares
+   are balanced within ±{int(PROVENANCE_TOL * 100)}% (accepted set); style shares are near 50/50 by construction. If the target is
+   reached while provenance is imbalanced, further candidates are accepted only from the minority provenance until the balance
+   condition holds. If fewer than {TARGET_QUESTIONS} questions are kept after {ANCHOR_ROUNDS} rounds, the run stops and the
+   counts are reported; no rule is relaxed.
 7. **Split.** `split = dev if int(sha1("split|" + doc_id)[:8], 16) % 10000 < 2000 else test` - split by document (20% dev), so no document
    appears in both splits. Note: `src/sc/evalrun.py:load_queries` recomputes a `split` column from `qa_id`; for this benchmark the stored
    `split` column must be used instead (document-level split).
@@ -2499,6 +3215,9 @@ Only the questions and short answers are LLM output; all evidence is from the do
 ## Models, versions, seeds
 
 - Generator: `{run['gen_model']}` (backend: {run['backend']}); verifier: `{run['verify_model']}`; prompt version `{PROMPT_VERSION}`.
+- Weight format: {'4-bit NF4 (bitsandbytes), `load_in_4bit = true` in questions_run.json' if run.get('load_in_4bit') else 'bf16 / model default (`load_in_4bit = false`)'}.
+- v2 model policy: generator `{REQUIRED_GEN_MODEL}` and verifier `{REQUIRED_VERIFY_MODEL}` (different model families);
+  7B-class models are refused by the script. The previous v1 run used 7B 4-bit models and is kept in `qa_v1.parquet`.
 - Chunk-tokenizer and token counts: `{TOKENIZER_NAME}`; language ID: fastText `{LID_MODEL_NAME}`.
 - Seeds: `SEED = {SEED}`; all derived RNGs are `random.Random(int(sha1(key)[:16], 16))` with explicit string keys documented above.
 - LLM cache: `llm_cache/<sha1(model|temp|max_tokens|nonce|prompt)[:32]>.json`; `nonce>0` is only used for parse-failure retries.
@@ -2511,11 +3230,13 @@ python scripts/build_unpc.py --stage corpus     # selection -> corpus.parquet, s
 python scripts/build_unpc.py --stage estimate   # anchor candidates + call/token/hour estimate (no LLM calls)
 # questions on a GPU machine (HF backend swaps the two models on and off the GPU; see RUN_ON_CLUSTER.md):
 python scripts/build_unpc.py --stage questions --backend hf \\
-    --gen-model Qwen/Qwen2.5-14B-Instruct --verify-model mistralai/Mistral-Nemo-Instruct-2407 --batch-size 8
+    --gen-model Qwen/Qwen2.5-14B-Instruct --verify-model mistralai/Mistral-Nemo-Instruct-2407 \\
+    --load-in-4bit --batch-size 8 --max-rounds 4 --target 800
 #   smoke test first (first 5 docs, outputs to data/unpc/smoke/, prints speed + projected time): add --limit-docs 5 --max-rounds 1
+#   the first v2 run renames an existing v1 data/unpc/qa.parquet to data/unpc/qa_v1.parquet (v1 side files -> *_v1.*)
 #   or --backend api with UNPC_API_KEY / UNPC_API_BASE set in the environment (key is read from the env var, never printed)
-python scripts/build_unpc.py --stage report     # qa.parquet -> audit_sheet_unpc.csv, README_unpc.md, build_report.md
-pytest tests/test_unpc_schema.py -q
+python scripts/build_unpc.py --stage report     # qa.parquet -> audit_sheet_unpc_v2.csv, README_unpc.md, build_report.md
+python -m pytest tests/test_unpc_schema.py -q
 ```
 
 All stages are deterministic given the cache and resumable: finished LLM calls are replayed from `llm_cache/`
@@ -2531,6 +3252,10 @@ All stages are deterministic given the cache and resumable: finished LLM calls a
   boilerplate removal drops most of these lines, and anchors are drawn from the body.
 - UN editorial notes sometimes remain in the body text (not matched by the boilerplate rules); the fact-bearing judge
   avoids using them as anchors.
+- v1 -> v2: `corpus.parquet`, `sentences.parquet`, the anchor sampling and the seeds are unchanged; only the question
+  prompts, the anchor header rule, the local filters (word-count ratio, script purity, deictic) and the verification
+  stack (blind answer + answer agreement, presupposition, specificity, Arabic fluency, back-translation faithfulness)
+  changed, together with the 14B generator / Nemo verifier pair. v1 questions remain in `qa_v1.parquet`.
 """
     (UNPC / "README_unpc.md").write_text(rd, encoding="utf-8")
     print("wrote", UNPC / "README_unpc.md")
@@ -2548,14 +3273,18 @@ def main(argv=None):
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--dtype", default="bfloat16")
     ap.add_argument("--load-in-4bit", action="store_true",
-                    help="HF backend: load models with 4-bit NF4 quantization (bitsandbytes) so "
-                         "7B-class models need ~5-7 GB; for shared/thin MIG slices (needs bitsandbytes)")
+                    help="HF backend: load models with 4-bit NF4 quantization (bitsandbytes); the v2 14B/Nemo pair "
+                         "needs ~9-12 GB VRAM per resident model, so 4-bit is the default setup on a 47 GB MIG slice")
+    ap.add_argument("--gpu-min-free-gb", type=float, default=None,
+                    help="HF backend: wait until at least this much GPU memory is free before loading a model "
+                         "(default: 12 GB with --load-in-4bit, 34 GB otherwise); retries every 60 s")
     ap.add_argument("--target", type=int, default=TARGET_QUESTIONS)
     ap.add_argument("--max-rounds", type=int, default=ANCHOR_ROUNDS)
     ap.add_argument("--temperature-gen", type=float, default=0.7)
     ap.add_argument("--max-fact-tokens", type=int, default=300)
     ap.add_argument("--max-gen-tokens", type=int, default=300)
     ap.add_argument("--max-verify-tokens", type=int, default=120)
+    ap.add_argument("--max-yesno-tokens", type=int, default=YESNO_MAX_TOKENS)
     ap.add_argument("--limit-docs", type=int, default=0,
                     help="smoke test: use only the first N selected documents, unlimited target, "
                          "write to data/unpc/smoke/ and print measured speed + projected full-run time")

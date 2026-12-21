@@ -27,7 +27,8 @@ QA_COLS = ["qa_id", "corpus", "answer", "question", "question_lang", "gold_doc_i
            "gold_article", "top1_score", "top2_score", "margin", "keep", "question_ar", "question_en",
            "split", "evidence_line_id", "evidence_text_ar", "evidence_text_en", "evidence_sent_idx_ar",
            "evidence_sent_idx_en", "query_style", "question_provenance", "gen_model", "verify_model",
-           "prompt_version", "answerable_ar", "answerable_en", "overlap_ar", "overlap_en"]
+           "prompt_version", "answerable_ar", "answerable_en", "overlap_ar", "overlap_en",
+           "verify_answer_ar", "verify_answer_en", "faithful_adapt"]
 AUDIT_COLS = ["qa_id", "question_ar", "question_en", "evidence_text_ar", "evidence_text_en",
               "HUMAN_answerable_AR_YES_NO", "HUMAN_answerable_EN_YES_NO",
               "HUMAN_same_meaning_YES_NO", "HUMAN_natural_AR_YES_NO", "HUMAN_natural_EN_YES_NO",
@@ -37,10 +38,14 @@ HUMAN_COLS = AUDIT_COLS[5:]
 QA_STR = ["qa_id", "corpus", "answer", "question", "question_lang", "gold_doc_id", "gold_lang",
           "gold_article", "question_ar", "question_en", "split", "evidence_line_id",
           "evidence_text_ar", "evidence_text_en", "query_style", "question_provenance",
-          "gen_model", "verify_model", "prompt_version"]
+          "gen_model", "verify_model", "prompt_version", "verify_answer_ar", "verify_answer_en"]
 QA_FLOAT = ["top1_score", "top2_score", "margin", "overlap_ar", "overlap_en"]
 QA_INT = ["evidence_sent_idx_ar", "evidence_sent_idx_en"]
-QA_BOOL = ["keep", "answerable_ar", "answerable_en"]
+QA_BOOL = ["keep", "answerable_ar", "answerable_en", "faithful_adapt"]
+
+REQUIRED_GEN_MODEL = "Qwen/Qwen2.5-14B-Instruct"
+REQUIRED_VERIFY_MODEL = "mistralai/Mistral-Nemo-Instruct-2407"
+WORD_RATIO_LO, WORD_RATIO_HI = 0.5, 2.0
 
 
 def _sha1(s: str) -> str:
@@ -75,7 +80,7 @@ def doc_text(corpus) -> dict:
 # files, citations
 # ----------------------------------------------------------------------------------
 def test_required_files_exist():
-    for name in ("corpus.parquet", "sentences.parquet", "qa.parquet", "audit_sheet_unpc.csv",
+    for name in ("corpus.parquet", "sentences.parquet", "qa.parquet", "audit_sheet_unpc_v2.csv",
                  "questions_per_doc.csv", "README_unpc.md", "build_report.md"):
         p = DATA / name
         assert p.exists() and p.stat().st_size > 0, f"missing {name}"
@@ -86,6 +91,17 @@ def test_readme_acknowledges_un_and_cites_ziemski():
     assert "United Nations" in txt
     assert "Ziemski" in txt and "2016" in txt and "United Nations Parallel Corpus" in txt
     assert "acknowledge" in txt.lower()
+    assert "qa_v1.parquet" in txt
+    assert "audit_sheet_unpc_v2.csv" in txt
+
+
+def test_qa_v1_preserved():
+    if ALLOW_STUB:
+        pytest.skip("stub plumbing run")
+    p = DATA / "qa_v1.parquet"
+    assert p.exists(), "qa_v1.parquet must be kept next to qa.parquet (v1 must not be deleted)"
+    v1 = pd.read_parquet(p, columns=["prompt_version"])
+    assert len(v1) > 0 and (v1["prompt_version"].astype(str) != "v2").all()
 
 
 # ----------------------------------------------------------------------------------
@@ -122,12 +138,14 @@ def test_qa_schema(qa):
               "question_ar", "question_en", "split", "evidence_line_id", "evidence_text_ar",
               "evidence_text_en", "query_style", "question_provenance", "gen_model", "verify_model",
               "prompt_version", "evidence_sent_idx_ar", "evidence_sent_idx_en", "keep",
-              "answerable_ar", "answerable_en", "overlap_ar", "overlap_en"):
+              "answerable_ar", "answerable_en", "overlap_ar", "overlap_en",
+              "verify_answer_ar", "verify_answer_en", "faithful_adapt"):
         assert not qa[c].isna().any(), f"{c} has NaN"
     assert set(qa["question_lang"]) <= {"ar", "en"}
     assert set(qa["split"]) <= {"dev", "test"}
     assert set(qa["query_style"]) <= {"natural", "keyword"}
     assert set(qa["question_provenance"]) <= {"generated_ar", "generated_en"}
+    assert (qa["prompt_version"].astype(str) == "v2").all(), "qa.parquet must have prompt_version = v2"
 
 
 # ----------------------------------------------------------------------------------
@@ -202,10 +220,18 @@ def test_qa_no_duplicates_and_rows(qa):
 
 
 def test_qa_counts_and_caps(qa):
-    assert len(qa) >= 1000, f"only {len(qa)} kept questions"
+    assert len(qa) >= 800, f"only {len(qa)} kept questions (target >= 800)"
     assert qa["gold_doc_id"].nunique() >= 250
     per_doc = qa.groupby("gold_doc_id").size()
     assert per_doc.max() <= 6, f"a document has {per_doc.max()} questions"
+
+
+def test_qa_verify_v2_fields(qa):
+    va_ar = qa["verify_answer_ar"].astype(str).str.strip()
+    va_en = qa["verify_answer_en"].astype(str).str.strip()
+    assert (va_ar != "").all(), "verify_answer_ar must be non-empty for every kept question"
+    assert (va_en != "").all(), "verify_answer_en must be non-empty for every kept question"
+    assert (qa["faithful_adapt"] == True).all()  # noqa: E712
 
 
 def test_qa_question_fields(qa):
@@ -290,6 +316,115 @@ def test_qa_word_count_and_overlap(qa):
             ov = _overlap(q, ev, lang)
             assert abs(ov - float(stored)) < 1e-3, f"{r.qa_id} {lang}: stored overlap {stored} != {ov}"
             assert ov <= 0.30, f"{r.qa_id} {lang}: overlap {ov:.3f} > 0.30"
+        ratio = len(str(r.question_ar).split()) / max(1, len(str(r.question_en).split()))
+        assert WORD_RATIO_LO <= ratio <= WORD_RATIO_HI, f"{r.qa_id}: ar/en word ratio {ratio:.2f}"
+
+
+# ---- v2 script purity / deictic / anchor header rules (independent re-implementation) ----
+_AR_PUNCT = set("؟،؛.,:;-/()%\"'")
+_AR_LATIN_RUN = re.compile(r"[A-Za-z]+")
+_AR_ACRONYM = re.compile(r"[A-Z]{2,8}")
+
+
+def _ar_letter(ch: str) -> bool:
+    o = ord(ch)
+    return (0x0621 <= o <= 0x063A or 0x0641 <= o <= 0x064A or 0x066E <= o <= 0x066F
+            or 0x0671 <= o <= 0x06D3 or o == 0x06D5 or 0x06FA <= o <= 0x06FF
+            or 0x0750 <= o <= 0x077F or 0x08A0 <= o <= 0x08FF)
+
+
+def _ar_mark(ch: str) -> bool:
+    o = ord(ch)
+    return (0x0610 <= o <= 0x061A or o == 0x0640 or 0x064B <= o <= 0x065F or o == 0x0670
+            or 0x06D6 <= o <= 0x06ED)
+
+
+def _any_digit(ch: str) -> bool:
+    o = ord(ch)
+    return ("0" <= ch <= "9") or (0x0660 <= o <= 0x0669) or (0x06F0 <= o <= 0x06F9)
+
+
+def _script_pure(q: str, lang: str) -> bool:
+    q = str(q)
+    if not q.strip():
+        return False
+    if lang == "en":
+        has_latin = False
+        for c in q:
+            if c.isalpha():
+                if "LATIN" not in unicodedata.name(c, ""):
+                    return False
+                has_latin = True
+            elif c.isspace():
+                continue
+            elif 0x20 <= ord(c) <= 0x7E:
+                continue
+            else:
+                return False
+        return has_latin
+    covered = set()
+    for m in _AR_LATIN_RUN.finditer(q):
+        a, b = m.start(), m.end()
+        before = q[a - 1] if a > 0 else " "
+        after = q[b] if b < len(q) else " "
+        if ((before.isspace() or before in _AR_PUNCT) and (after.isspace() or after in _AR_PUNCT)
+                and _AR_ACRONYM.fullmatch(m.group(0))):
+            covered.update(range(a, b))
+    has_ar = False
+    for i, c in enumerate(q):
+        if c.isspace() or _any_digit(c) or c in _AR_PUNCT:
+            continue
+        if _ar_letter(c):
+            has_ar = True
+            continue
+        if _ar_mark(c) or i in covered:
+            continue
+        return False
+    return has_ar
+
+
+_EN_DEICTIC = re.compile(
+    r"(?i)\b(?:this|that|these|those)\b|\bthe\s+(?:document|report|resolution|study|paper)\b")
+_AR_DEICTIC = re.compile(
+    r"(?<![\w])(?:وب|ول|فب|فل|[وفبل])?(?:هذا|هذه|هذان|ذلك|تلك)(?![\w])"
+    r"|(?<![\w])(?:(?:[وفبك]?ال)|لل)(?:مذكور(?:ة)?|وثيقة|تقرير)(?![\w])")
+_EN_HEADER = re.compile(
+    r"^(?:held\s+(?:at|in|on)\b|the\s+(?:meeting|session)\s+(?:was\s+|is\s+)?"
+    r"(?:called to order|opened|commenced|resumed|adjourned|suspended|held)\b)", re.I)
+_AR_HEADER = re.compile(
+    r"^(?:افتتح(?:ت)?\s+(?:الجلسة|الاجتماع)|دُ?عي(?:ت)?\s+(?:الجلسة|الاجتماع)\s+إلى\s+النظام|"
+    r"عُ?قد(?:ت)?\s+(?:الجلسة|الاجتماع)|معقود(?:ة)?\s+(?:في|بـ)\s|بدأ(?:ت)?\s+(?:الجلسة|الاجتماع))")
+
+
+def test_qa_script_purity_100pct(qa):
+    bad = []
+    for r in qa.itertuples():
+        if not _script_pure(r.question_ar, "ar"):
+            bad.append((r.qa_id, "ar"))
+        if not _script_pure(r.question_en, "en"):
+            bad.append((r.qa_id, "en"))
+    assert not bad, f"script purity must pass 100%; first failures: {bad[:10]}"
+
+
+def test_qa_no_deictic_questions(qa):
+    bad = []
+    for r in qa.itertuples():
+        if _AR_DEICTIC.search(str(r.question_ar)):
+            bad.append((r.qa_id, "ar"))
+        if _EN_DEICTIC.search(str(r.question_en)):
+            bad.append((r.qa_id, "en"))
+    assert not bad, f"deictic wording in kept questions: {bad[:10]}"
+
+
+def test_qa_evidence_not_bare_header(qa):
+    for r in qa.itertuples():
+        for lang, ev in (("ar", str(r.evidence_text_ar)), ("en", str(r.evidence_text_en))):
+            t = ev.strip()
+            assert not (t.endswith(":") or t.endswith("：")), f"{r.qa_id} {lang}: list lead-in evidence"
+            if lang == "ar":
+                assert not _AR_HEADER.search(t), f"{r.qa_id}: bare Arabic meeting header evidence"
+            else:
+                assert not _EN_HEADER.search(t), f"{r.qa_id}: bare English meeting header evidence"
 
 
 def test_qa_answerable_flags(qa):
@@ -334,17 +469,22 @@ def test_models_recorded(qa):
     ver = set(qa["verify_model"].unique())
     assert len(gen) == 1 and next(iter(gen)).strip() != ""
     assert len(ver) == 1 and next(iter(ver)).strip() != ""
-    assert (qa["prompt_version"].astype(str).str.len() > 0).all()
+    g, v = next(iter(gen)), next(iter(ver))
+    assert (qa["prompt_version"].astype(str) == "v2").all()
     if not ALLOW_STUB:
-        assert "stub" not in next(iter(gen)).lower(), "qa.parquet was produced by the stub backend"
-        assert "stub" not in next(iter(ver)).lower(), "qa.parquet was produced by the stub backend"
+        assert "stub" not in g.lower(), "qa.parquet was produced by the stub backend"
+        assert "stub" not in v.lower(), "qa.parquet was produced by the stub backend"
+        assert g == REQUIRED_GEN_MODEL, f"generator must be {REQUIRED_GEN_MODEL}, got {g}"
+        assert v == REQUIRED_VERIFY_MODEL, f"verifier must be {REQUIRED_VERIFY_MODEL}, got {v}"
+        assert g.lower() != v.lower(), "generator and verifier must be different model families"
+        assert "7b" not in g.lower() and "7b" not in v.lower(), "7B fallback models are not allowed in v2"
 
 
 # ----------------------------------------------------------------------------------
 # audit sheet
 # ----------------------------------------------------------------------------------
 def test_audit_sheet(qa):
-    p = DATA / "audit_sheet_unpc.csv"
+    p = DATA / "audit_sheet_unpc_v2.csv"
     raw = p.read_bytes()
     assert raw.startswith(b"\xef\xbb\xbf"), "audit sheet must be UTF-8 with BOM"
     sheet = pd.read_csv(p, encoding="utf-8-sig", dtype=str, keep_default_na=False)
@@ -390,10 +530,16 @@ def test_questions_per_doc_csv(qa, corpus):
 
 def test_build_report_has_required_sections():
     txt = (DATA / "build_report.md").read_text(encoding="utf-8")
-    for heading in ("### Kept questions per document", "### Keyword / natural split",
-                    "### Provenance balance", "### Rejection reasons per language",
-                    "### JSON parse-failure rate"):
+    for heading in ("### Counts per verification rule", "### Kept questions per document",
+                    "### Keyword / natural split", "### Provenance balance",
+                    "### Rejection reasons per language", "### JSON parse-failure rate",
+                    "### Local filters"):
         assert heading in txt, f"build_report.md missing section: {heading}"
-    for stage in ("| fact |", "| generate |", "| adapt |", "| verify_ar |", "| verify_en |"):
+    for stage in ("| fact |", "| generate |", "| adapt |", "| verify_ar |", "| verify_en |",
+                  "| same_answer_ar |", "| same_answer_en |", "| presupp_ar |", "| presupp_en |",
+                  "| specific_ar |", "| specific_en |", "| fluency |", "| backtrans |", "| faithful |"):
         assert stage in txt, f"parse-failure table missing row {stage}"
+    for rule in ("word-count ratio", "script purity", "deictic wording", "(d) Arabic fluency",
+                 "(e) adaptation faithfulness", "(b) presupposition", "(c) specificity"):
+        assert rule in txt, f"counts-per-rule table missing: {rule}"
     assert "PASS" in txt.split("### Provenance balance", 1)[1].split("###", 1)[0]
